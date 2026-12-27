@@ -1,0 +1,11 @@
+{
+  "name": "nsh-pixijs-playground",
+  "id": "com.example.nshpixijsplayground",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "nsh-pixijs": {
+      "path": ".."
+    }
+  }
+}

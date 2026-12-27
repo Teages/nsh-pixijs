@@ -1,0 +1,32 @@
+{
+  "name": "nsh-pixijs",
+  "type": "module",
+  "version": "0.1.0",
+  "private": true,
+  "description": "PixiJS integration for Native Shell (NSH)",
+  "author": "Teages",
+  "license": "MIT",
+  "scripts": {
+    "prepare": "nsh check playground",
+    "lint": "eslint",
+    "fmt": "eslint --fix",
+    "check": "nsh check playground",
+    "test": "nsh test playground"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.26.0",
+      "onFail": "download"
+    },
+    "runtime": {
+      "name": "node",
+      "version": "^26",
+      "onFail": "download"
+    }
+  },
+  "devDependencies": {
+    "@antfu/eslint-config": "^10.0.0",
+    "eslint": "^10.13.0"
+  }
+}

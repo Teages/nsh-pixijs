@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "nsh-pixijs",
+      "version": "0.1.0",
+      "path": "..",
+      "module": "nsh-pixijs/native",
+      "exports": {
+        "nsh-pixijs": "src/index.tsx"
+      }
+    }
+  ]
+}
