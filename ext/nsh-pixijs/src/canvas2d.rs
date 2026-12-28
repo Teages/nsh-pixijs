@@ -1263,6 +1263,16 @@ impl Default for CanvasState {
 }
 
 impl CanvasState {
+    /// Whether a drawing casts a shadow: per the HTML Canvas 2D spec,
+    /// only when `shadowColor` has non-zero alpha and `shadowBlur > 0`
+    /// or either offset is non-zero.
+    fn casts_shadow(&self) -> bool {
+        self.shadow_color[3] > 0
+            && (self.shadow_blur > 0.0
+                || self.shadow_offset_x != 0.0
+                || self.shadow_offset_y != 0.0)
+    }
+
     /// The stroke `strokeText` draws with.
     fn stroke(&self) -> Stroke {
         Stroke {
@@ -2401,7 +2411,8 @@ impl NativeCanvas2D {
     /// invalid one keeps the previous color), blurred by `blur` pixels
     /// (a negative blur is none), `offset_x` and `offset_y` device pixels
     /// down and right of the drawing (not transformed). A transparent
-    /// color casts none.
+    /// color casts none, and per a canvas's shadow rule so does a shadow
+    /// with zero blur and zero offset both.
     pub fn set_shadow(&mut self, color: String, blur: f64, offset_x: f64, offset_y: f64) {
         if let Some(rgba) = parse_color(&color) {
             self.state.shadow_color = rgba;
@@ -2479,7 +2490,7 @@ impl NativeCanvas2D {
             return;
         };
         let paint = self.state.stroke.clone();
-        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+        if paint.is_invisible() && !self.state.casts_shadow() {
             return;
         }
         let stroke = self.state.stroke();
@@ -2610,7 +2621,7 @@ impl NativeCanvas2D {
             return;
         };
         let paint = self.state.fill.clone();
-        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+        if paint.is_invisible() && !self.state.casts_shadow() {
             return;
         }
         self.draw_run(&TextRun::path(path), &paint, None);
@@ -2623,7 +2634,7 @@ impl NativeCanvas2D {
             return;
         };
         let paint = self.state.stroke.clone();
-        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+        if paint.is_invisible() && !self.state.casts_shadow() {
             return;
         }
         let stroke = self.state.stroke();
@@ -2755,18 +2766,24 @@ impl NativeCanvas2D {
     /// descriptor covers `weight_min..=weight_max`: `font` naming the family
     /// matches those faces by CSS weight, and a variable face is shaped and
     /// scaled at the requested weight clamped to that range, as a browser's
-    /// `document.fonts` does. The number of faces the bytes hold; throws when
-    /// they are no font.
+    /// `document.fonts` does. `(0, 0)` is the omitted / `auto` descriptor:
+    /// a variable face keeps its font's whole `wght` axis and a static face
+    /// its own weight. The number of faces the bytes hold; throws when they
+    /// are no font.
     pub fn register_font_face(
         family: String,
         bytes: Vec<u8>,
         weight_min: u32,
         weight_max: u32,
     ) -> Result<u32, String> {
-        let min = weight_min.clamp(1, 1000) as u16;
-        let max = weight_max.clamp(1, 1000) as u16;
-        let (weight_min, weight_max) = if min <= max { (min, max) } else { (max, min) };
-        register_font_family(family, bytes, Some((weight_min, weight_max)))
+        let descriptor = if weight_min == 0 && weight_max == 0 {
+            (0, 0)
+        } else {
+            let min = weight_min.clamp(1, 1000) as u16;
+            let max = weight_max.clamp(1, 1000) as u16;
+            if min <= max { (min, max) } else { (max, min) }
+        };
+        register_font_family(family, bytes, Some(descriptor))
     }
 
     /// Whether the machine's fonts were found (one without any needs
@@ -2827,7 +2844,9 @@ fn load_font_faces(font_system: &mut FontSystem, data: Vec<u8>) -> Vec<LoadedFac
 }
 
 /// Registers decoded bytes under a family alias, optionally with the weight
-/// range of a `FontFace` descriptor (none: the font's own weights / axis).
+/// range of a `FontFace` descriptor (none: the font's own weights / axis;
+/// `(0, 0)`: the omitted / `auto` descriptor, resolved per face to the
+/// variable axis or intrinsic weight).
 fn register_font_family(
     family: String,
     bytes: Vec<u8>,
@@ -2851,10 +2870,21 @@ fn register_font_family(
             }
         }
     }
-    if let Some((weight_min, weight_max)) = descriptor {
+    if let Some((declared_min, declared_max)) = descriptor {
         let mut candidates = Vec::with_capacity(faces.len());
         for face in &faces {
             let variable_range = face_variable_range(&mut font_system, face.id, face.weight);
+            let (weight_min, weight_max) = if declared_min == 0 && declared_max == 0 {
+                match variable_range {
+                    Some((min, max)) => (
+                        min.round().clamp(1.0, 1000.0) as u16,
+                        max.round().clamp(1.0, 1000.0) as u16,
+                    ),
+                    None => (face.weight, face.weight),
+                }
+            } else {
+                (declared_min, declared_max)
+            };
             candidates.push(RegisteredFace {
                 face_id: face.id,
                 weight_min,
@@ -2991,7 +3021,7 @@ impl NativeCanvas2D {
         if state.composite == CompositeOp::Copy {
             pixmap.fill(Color::TRANSPARENT);
         }
-        if state.shadow_color[3] > 0 {
+        if state.casts_shadow() {
             let sigma = state.shadow_blur / 2.0;
             let pad = blur_extent(sigma) + 1.0;
             if let Some(bounds) = Rect::from_xywh(adj_dx, adj_dy, adj_dw, adj_dh)
@@ -3075,7 +3105,7 @@ impl NativeCanvas2D {
         } else {
             self.state.fill.clone()
         };
-        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+        if paint.is_invisible() && !self.state.casts_shadow() {
             return;
         }
         let mut font_system = font_system();
@@ -3136,7 +3166,7 @@ impl NativeCanvas2D {
         if state.composite == CompositeOp::Copy {
             pixmap.fill(Color::TRANSPARENT);
         }
-        if state.shadow_color[3] > 0 {
+        if state.casts_shadow() {
             let sigma = state.shadow_blur / 2.0;
             let pad = blur_extent(sigma) + 1.0;
             let region = shadow_region(
@@ -4226,6 +4256,61 @@ mod tests {
         );
     }
 
+    /// Per the Canvas 2D shadow rule, `shadowBlur == 0` with both offsets
+    /// zero casts no shadow: PixiJS's `BitmapFont` resets its shadow to black
+    /// with all three zero, which must leave a translucent fill with its own
+    /// alpha. A non-zero blur or offset still casts a shadow.
+    #[test]
+    fn a_zero_blur_zero_offset_shadow_is_not_drawn() {
+        let fill = |shadow: Option<(&str, f64, f64, f64)>| {
+            let mut canvas = NativeCanvas2D::new(40, 40);
+            canvas.set_fill_color("rgba(255, 0, 0, 0.25)".to_owned());
+            if let Some((color, blur, x, y)) = shadow {
+                canvas.set_shadow(color.to_owned(), blur, x, y);
+            }
+            canvas.fill_rect(10.0, 10.0, 20.0, 20.0);
+            canvas.rgba()
+        };
+        let plain = fill(None);
+        let zero = fill(Some(("black", 0.0, 0.0, 0.0)));
+        assert_eq!(zero, plain, "an unblurred, unoffset shadow draws nothing");
+        assert_eq!(
+            pixel(&zero, 40, 20, 20),
+            [255, 0, 0, 64],
+            "the translucent fill keeps its own alpha"
+        );
+        assert_eq!(pixel(&zero, 40, 5, 5), [0, 0, 0, 0]);
+        // A non-zero blur casts a shadow even with zero offset.
+        let blurred = fill(Some(("black", 4.0, 0.0, 0.0)));
+        assert_ne!(
+            pixel(&blurred, 40, 20, 20),
+            [255, 0, 0, 64],
+            "the blurred shadow darkens the fill's pixels"
+        );
+        assert!(
+            pixel(&blurred, 40, 20, 20)[3] > 64,
+            "the shadow shows through the translucent fill"
+        );
+        // A non-zero offset casts a shadow even with zero blur.
+        let offset = fill(Some(("black", 0.0, 5.0, 5.0)));
+        assert_eq!(
+            pixel(&offset, 40, 11, 11),
+            [255, 0, 0, 64],
+            "the fill alone where the shadow does not reach"
+        );
+        assert_eq!(
+            pixel(&offset, 40, 20, 20),
+            [64, 0, 0, 255],
+            "the offset shadow under the translucent fill"
+        );
+        assert_eq!(
+            pixel(&offset, 40, 33, 33),
+            [0, 0, 0, 255],
+            "the offset shadow is drawn"
+        );
+        assert_eq!(pixel(&offset, 40, 5, 5), [0, 0, 0, 0]);
+    }
+
     /// PixiJS's drop shadow: the text is lifted off the canvas by the
     /// shadow's distance and only the shadow, brought back by its offset,
     /// shows, where the text was meant to be.
@@ -4989,6 +5074,57 @@ mod tests {
         assert!(
             near(clamped400, clamped900, 0.01),
             "descriptor range clamps 900 to 400: {clamped400} vs {clamped900}"
+        );
+    }
+
+    /// An omitted / `auto` `FontFace` weight descriptor (`0, 0`) leaves a
+    /// variable font's whole `wght` axis usable, so 700 and 900 render bolder
+    /// than 400, while an explicit `(400, 400)` descriptor still clamps.
+    #[test]
+    fn an_auto_font_face_weight_leaves_the_variable_axis_unclamped() {
+        let outfit = std::path::Path::new(
+            ".cache/pixi-visual-v8.24.0/tests/visual/assets/fonts/outfit.woff2",
+        );
+        if !outfit.exists() {
+            return;
+        }
+        let bytes = std::fs::read(outfit).expect("outfit.woff2");
+        NativeCanvas2D::register_font_face("Nsh Auto Weight Test".to_owned(), bytes.clone(), 0, 0)
+            .expect("auto variable face loads");
+        NativeCanvas2D::register_font_face("Nsh Auto Clamped Test".to_owned(), bytes, 400, 400)
+            .expect("auto clamped face loads");
+        let measure_and_ink = |family: &str, weight: u16| {
+            let font = format!("{weight} 40px \"{family}\"");
+            let mut c = canvas(320, 64, &font);
+            c.set_fill_color("white".to_owned());
+            c.fill_text("Weight".to_owned(), 2.0, 48.0);
+            let m = measured(&c, "Weight");
+            (metric(&m, "width"), count(&c.rgba(), |alpha| alpha > 128))
+        };
+        let (w400, ink400) = measure_and_ink("Nsh Auto Weight Test", 400);
+        let (w700, ink700) = measure_and_ink("Nsh Auto Weight Test", 700);
+        let (w900, ink900) = measure_and_ink("Nsh Auto Weight Test", 900);
+        assert!(
+            w700 > w400 + 1.0,
+            "auto 400 → 700 advances: {w400} → {w700}"
+        );
+        assert!(
+            w900 > w400 + 2.0,
+            "auto 400 → 900 advances: {w400} → {w900}"
+        );
+        assert!(
+            ink700 > ink400 + 50,
+            "auto 400 → 700 ink: {ink400} → {ink700}"
+        );
+        assert!(
+            ink900 > ink400 + 100,
+            "auto 400 → 900 ink: {ink400} → {ink900}"
+        );
+        let (clamped400, ink_clamped400) = measure_and_ink("Nsh Auto Clamped Test", 400);
+        let (clamped900, ink_clamped900) = measure_and_ink("Nsh Auto Clamped Test", 900);
+        assert!(
+            near(clamped400, clamped900, 0.01) && ink_clamped400 == ink_clamped900,
+            "explicit (400, 400) still clamps 900 to 400: {clamped400} vs {clamped900}, ink {ink_clamped400} vs {ink_clamped900}"
         );
     }
 

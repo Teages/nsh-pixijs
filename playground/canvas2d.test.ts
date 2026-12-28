@@ -207,6 +207,17 @@ test('a stroke, a shadow and gradients reach the canvas as pixi.js sets them, th
   expect(count(shadowed, green, 0, 0, 30, 40)).toBeGreaterThan(20)
   expect(count(shadowed, red, 50, 0, 30, 40)).toBeGreaterThan(20)
   expect(count(shadowed, ink, 0, 5, 200, 1)).toBe(0)
+  // A shadow with zero blur and zero offset is not drawn (HTML Canvas 2D): a translucent fill keeps its own alpha.
+  context.shadowColor = 'rgba(0,0,0,1)'
+  context.shadowBlur = 0
+  context.shadowOffsetX = 0
+  context.shadowOffsetY = 0
+  context.clearRect(0, 0, 200, 100)
+  context.fillStyle = 'rgba(255,0,0,0.25)'
+  context.fillRect(20, 20, 20, 20)
+  expect(pixelsOf(context.getImageData(20, 20, 1, 1), 0, 0, 1, 1)).toEqual([
+    [255, 0, 0, 64],
+  ])
   context.shadowColor = 'rgba(0,0,0,0)'
   context.fillStyle = '#000000'
   context.fillText('I', 100, 100)
@@ -568,8 +579,9 @@ test('pixi.js\'s Text constructs and measures in QuickJS, with a FillGradient an
   expect(pageContext.native.width).toBe(512)
   const baked = pageContext.getImageData(0, 0, 512, 512)
   expect(count(baked, white)).toBeGreaterThan(100)
-  // White, with the gray fringe of the shadow pixi.js sets under the glyphs (black, unblurred, unoffset): nothing but grayscale.
+  // White alone: pixi.js resets the shadow to black with zero blur and zero offset, which draws no shadow fringe.
   expect(count(baked, p => p[3]! > 0 && !(p[0] === p[1] && p[1] === p[2]))).toBe(0)
+  expect(count(baked, p => p[3]! > 0 && !(p[0] === 255 && p[1] === 255 && p[2] === 255))).toBe(0)
   for (const char of 'Bitmap 123') {
     expect(font.chars[char]).toBeDefined()
     expect(font.chars[char]!.xAdvance).toBeGreaterThan(char === ' '

@@ -92,11 +92,11 @@ export class FontFace {
   }
 }
 
-/** A `FontFace` weight descriptor as the CSS weight range it declares: `normal` (400), `bold` (700), a number, or two numbers. Anything else is `normal`. */
+/** A `FontFace` weight descriptor as the CSS weight range it declares: `auto` or omitted (`0, 0`, meaning the font's own weight or variable axis), `normal` (400), `bold` (700), a number, or two numbers. Anything else is `normal`. */
 function fontWeightRange(weight: string | number | undefined): [number, number] {
   const clamp = (value: number): number => Math.min(1000, Math.max(1, Math.round(value)))
   if (weight === undefined)
-    return [400, 400]
+    return [0, 0]
   if (typeof weight === 'number') {
     return Number.isFinite(weight)
       ? [
@@ -106,6 +106,8 @@ function fontWeightRange(weight: string | number | undefined): [number, number] 
       : [400, 400]
   }
   const text = weight.trim().toLowerCase()
+  if (text === 'auto')
+    return [0, 0]
   if (text === 'normal')
     return [400, 400]
   if (text === 'bold')
