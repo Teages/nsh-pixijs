@@ -555,8 +555,17 @@ impl WgpuDevice {
             None | Some("") => TextureViewDesc::default(),
             Some(json) => convert::parse("createTextureView", json)?,
         };
+        let aspect = match desc.aspect.as_deref() {
+            None => TextureAspect::All,
+            Some(name) => convert::aspect(name)?,
+        };
+        // WebGPU resolves an omitted view format from the aspect: a
+        // depth-only view of `depth24plus-stencil8` is `depth24plus`.
         let format = match desc.format.as_deref() {
-            None => texture.format,
+            None => texture
+                .format
+                .aspect_specific_format(aspect)
+                .unwrap_or(texture.format),
             Some(name) => convert::texture_format(name)?,
         };
         let dimension = match desc.dimension.as_deref() {
@@ -569,10 +578,6 @@ impl WgpuDevice {
                 }
                 wgpu::TextureDimension::D2 => TextureViewDimension::D2,
             },
-        };
-        let aspect = match desc.aspect.as_deref() {
-            None => TextureAspect::All,
-            Some(name) => convert::aspect(name)?,
         };
         let mips = view_range(
             "baseMipLevel",

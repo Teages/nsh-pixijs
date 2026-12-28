@@ -164,19 +164,163 @@ export class ImageData {
  * there for the texture upload, and JS holds its size. `pixi.js` tells an
  * image resource by `instanceof ImageBitmap`.
  */
-export class ImageBitmap {
-  constructor(readonly native: NativeImageBitmap) {}
+export class ImageBitmap extends EventTarget {
+  private handle: NativeImageBitmap | undefined
+
+  constructor(native?: NativeImageBitmap) {
+    super()
+    this.handle = native
+  }
+
+  /** The decoded Rust bitmap behind the image; throws until an `Image` has loaded. */
+  get native(): NativeImageBitmap {
+    if (this.handle === undefined)
+      throw new Error('ImageBitmap: the image has no decoded pixels yet')
+    return this.handle
+  }
+
+  /** Whether the pixels are there (an `Image` before its source loaded has none). */
+  protected get decoded(): boolean {
+    return this.handle !== undefined
+  }
+
+  /** Replaces the Rust bitmap with `native`, closing the previous one. */
+  protected adoptNative(native: NativeImageBitmap): void {
+    this.handle?.close()
+    this.handle = native
+  }
+
+  /** Drops the Rust bitmap, if any. */
+  protected dropNative(): void {
+    this.handle?.close()
+    this.handle = undefined
+  }
 
   get width(): number {
-    return this.native.width
+    return this.handle?.width ?? 0
   }
 
   get height(): number {
-    return this.native.height
+    return this.handle?.height ?? 0
   }
 
   close(): void {
-    this.native.close()
+    this.dropNative()
+  }
+}
+
+/**
+ * An `Image` as the DOM's (`HTMLImageElement`, or `ImageLike` as `pixi.js`
+ * reads it), over the Rust image decoder: setting `src` fetches the URL
+ * (`data:` URLs are read locally) and decodes it into a `NativeImageBitmap`,
+ * firing `onload` or `onerror` — `decode()` awaits the load. It is an
+ * `ImageBitmap` too (the pixels are the decoded bitmap), so `pixi.js`'s
+ * `Texture.from(image)` and `drawImage(image, ...)` take it as an image.
+ */
+export class Image extends ImageBitmap {
+  private source = ''
+  private current = ''
+  private completeValue = true
+  private pending: Promise<void> | undefined
+  private loadSequence = 0
+  private readonly attributeWidth: number
+  private readonly attributeHeight: number
+  /** The CORS setting kept as set (nothing is enforced without a DOM). */
+  crossOrigin: string | null = null
+  onload: ((event: Event) => unknown) | null = null
+  onerror: ((event: Event) => unknown) | null = null
+
+  constructor(width?: number, height?: number) {
+    super()
+    this.attributeWidth = width ?? 0
+    this.attributeHeight = height ?? 0
+  }
+
+  /** Whether the image is loaded (or failed to load): `false` while its bytes are fetched and decoded. */
+  get complete(): boolean {
+    return this.completeValue
+  }
+
+  /** The URL the image currently shows. */
+  get currentSrc(): string {
+    return this.current
+  }
+
+  /** The image's source URL; assigning it fetches and decodes the image. */
+  get src(): string {
+    return this.source
+  }
+
+  set src(value: string) {
+    const url = String(value)
+    this.source = url
+    this.current = url
+    const sequence = ++this.loadSequence
+    this.completeValue = false
+    this.dropNative()
+    this.pending = this.load(url, sequence)
+  }
+
+  /** The image's width in pixels: its decoded width once loaded, the constructor's attribute before. */
+  override get width(): number {
+    return this.decoded
+      ? super.width
+      : this.attributeWidth
+  }
+
+  /** The image's height in pixels: its decoded height once loaded, the constructor's attribute before. */
+  override get height(): number {
+    return this.decoded
+      ? super.height
+      : this.attributeHeight
+  }
+
+  get naturalWidth(): number {
+    return super.width
+  }
+
+  get naturalHeight(): number {
+    return super.height
+  }
+
+  /** Resolves once the image is decoded; rejects when fetching or decoding it failed. */
+  decode(): Promise<void> {
+    return this.pending ?? Promise.resolve()
+  }
+
+  /** Removes the image from a document: a no-op where there is none. */
+  remove(): void {}
+
+  private load(url: string, sequence: number): Promise<void> {
+    const loading = (async () => {
+      if (url === '')
+        return
+      const response = await fetch(url)
+      if (!response.ok)
+        throw new Error(`Image: fetching ${JSON.stringify(url)} answered ${response.status} ${response.statusText}`)
+      const bitmap = nshGpuBackend.decodeImage(new Uint8Array(await response.arrayBuffer()))
+      if (sequence !== this.loadSequence) {
+        bitmap.close()
+        return
+      }
+      this.adoptNative(bitmap)
+    })()
+    loading.then(() => {
+      if (sequence !== this.loadSequence)
+        return
+      this.completeValue = true
+      const event = new Event('load')
+      this.onload?.(event)
+      this.dispatchEvent(event)
+    }, () => {
+      if (sequence !== this.loadSequence)
+        return
+      this.completeValue = true
+      const event = new Event('error')
+      this.onerror?.(event)
+      this.dispatchEvent(event)
+    })
+    return loading
   }
 }
 
@@ -319,6 +463,7 @@ async function install(): Promise<void> {
   defineGlobal('WheelEvent', WheelEvent)
   defineGlobal('ImageData', ImageData)
   defineGlobal('ImageBitmap', ImageBitmap)
+  defineGlobal('Image', Image)
   defineGlobal('createImageBitmap', createImageBitmap)
   defineGlobal('CanvasRenderingContext2D', NshCanvasRenderingContext2D)
   defineGlobal('FontFace', FontFace)

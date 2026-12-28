@@ -18,6 +18,7 @@ declare global {
   const WheelEvent: typeof import('./bootstrap').WheelEvent
   const ImageData: typeof import('./bootstrap').ImageData
   const ImageBitmap: typeof import('./bootstrap').ImageBitmap
+  const Image: typeof import('./bootstrap').Image
   const createImageBitmap: typeof import('./bootstrap').createImageBitmap
   const CanvasRenderingContext2D: typeof import('./canvas2d').NshCanvasRenderingContext2D
   const FontFace: typeof import('./fonts').FontFace
@@ -153,6 +154,16 @@ declare global {
 
   interface ImageData { readonly data: Uint8ClampedArray, readonly width: number, readonly height: number, readonly colorSpace: PredefinedColorSpace }
   interface ImageBitmap { readonly width: number, readonly height: number, close(): void }
+  interface HTMLImageElement extends ImageBitmap {
+    src: string
+    crossOrigin: string | null
+    readonly complete: boolean
+    readonly currentSrc: string
+    readonly naturalWidth: number
+    readonly naturalHeight: number
+    decode(): Promise<void>
+    remove(): void
+  }
   interface ImageBitmapOptions { premultiplyAlpha?: 'default' | 'premultiply' | 'none', colorSpaceConversion?: 'none' | 'default', resizeWidth?: number, resizeHeight?: number, resizeQuality?: 'pixelated' | 'low' | 'medium' | 'high' }
 }
 

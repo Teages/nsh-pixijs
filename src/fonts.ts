@@ -78,7 +78,7 @@ export class FontFace {
     }
     this.statusValue = 'loading'
     try {
-      registerFont(await fontBytes(this.source))
+      NativeCanvas2D.registerFontAs(unquotedFamily(this.family), await fontBytes(this.source))
     }
     catch (error) {
       this.statusValue = 'error'
@@ -89,6 +89,15 @@ export class FontFace {
     this.resolve(this)
     return this
   }
+}
+
+/** A `FontFace`'s family without the CSS quotes a quoted family may carry (`"'Outfit'"`, `'"Outfit"'`), trimmed. */
+function unquotedFamily(family: string): string {
+  const trimmed = family.trim()
+  const quoted = trimmed.length >= 2 && ((trimmed[0] === '"' && trimmed.at(-1) === '"') || (trimmed[0] === '\'' && trimmed.at(-1) === '\''))
+  return quoted
+    ? trimmed.slice(1, -1).trim()
+    : trimmed
 }
 
 /** The bytes of `source`: the font's own, or fetched from its URL (`data:` URLs decoded here). */
@@ -163,14 +172,22 @@ export class FontFaceSet extends Set<FontFace> {
 export const nshFontFaceSet: FontFaceSet = new FontFaceSet()
 
 /**
- * Registers a font from its bytes (a TrueType, OpenType or WOFF file, or a
- * collection) in the engine's font system, for `font` to name by family:
- * the number of faces loaded; throws when the bytes are no font. In a
- * browser there is no engine font system to add to: 0.
+ * Registers a font from its bytes (a TrueType, OpenType, WOFF or WOFF2
+ * file, or a collection) in the engine's font system, for `font` to name by
+ * family: the number of faces loaded; throws when the bytes are no font.
+ * `family`, when given, aliases the loaded faces under that name whatever
+ * the font calls itself (as a `FontFace`'s `family` does). In a browser
+ * there is no engine font system to add to: 0.
  */
-export function registerFont(bytes: Uint8Array): number {
+export function registerFont(bytes: Uint8Array, family?: string): number {
   if (hasBrowserDom())
     return 0
+  if (family !== undefined) {
+    const alias = unquotedFamily(family)
+    if (alias === '')
+      throw new TypeError('registerFont: the family alias is a non-empty string')
+    return NativeCanvas2D.registerFontAs(alias, bytes)
+  }
   return NativeCanvas2D.registerFont(bytes)
 }
 

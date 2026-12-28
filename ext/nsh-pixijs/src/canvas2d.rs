@@ -10,17 +10,25 @@
 //! without crossing JS, and [`NativeCanvas2D::rgba`] shows them to TS.
 //!
 //! The state is the Canvas 2D drawing state a text needs: the transform
-//! (`save`/`restore`), `font`, `textBaseline`, `textAlign`, `letterSpacing`,
-//! `fillStyle`/`strokeStyle` (a color or a gradient), the stroke's
+//! (`save`/`restore`, `scale`, `translate`, `rotate`, `transform`), `font`,
+//! `textBaseline`, `textAlign`, `letterSpacing`, `fillStyle`/`strokeStyle`
+//! (a color or a gradient), the stroke's
 //! `lineWidth`/`lineCap`/`lineJoin`/`miterLimit`, and the shadow's
 //! `shadowColor`/`shadowBlur`/`shadowOffsetX`/`shadowOffsetY`. A value a
 //! canvas would ignore (an unparsable `font`, an unknown baseline, a
-//! non-finite number) is ignored here too, the previous value kept.
+//! non-finite number) is ignored here too, the previous value kept. What a
+//! text's canvas needs beside its glyphs is here too, as the same drawing
+//! under the transform and the shadow: rectangles (`fillRect`, `strokeRect`),
+//! a current path (`beginPath` .. `fill`, `stroke`: `pixi.js`'s `trim` draws
+//! a text's canvas into another to find its ink, and a scene draws a line),
+//! and `drawImage` of another canvas or of a decoded image
+//! ([`crate::NativeImageBitmap`]).
 //!
 //! Pixels are `tiny-skia`'s: premultiplied RGBA8, rows from the top.
 
 use std::{
     borrow::Cow,
+    collections::{HashMap, HashSet},
     sync::{LazyLock, Mutex, MutexGuard},
 };
 
@@ -38,9 +46,12 @@ use serde_json::json;
 use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
 use swash::zeno::{Command, Format, PathData};
 use tiny_skia::{
-    Color, ColorU8, FillRule, GradientStop, IntSize, LineCap, LineJoin, Mask, Paint, Path,
-    PathBuilder, Pixmap, PixmapPaint, Point, Rect, Shader, SpreadMode, Stroke, Transform,
+    Color, ColorU8, FillRule, FilterQuality, GradientStop, IntSize, LineCap, LineJoin, Mask, Paint,
+    Path, PathBuilder, Pattern, Pixmap, PixmapPaint, PixmapRef, Point, Rect, Shader, SpreadMode,
+    Stroke, Transform,
 };
+
+use crate::NativeImageBitmap;
 
 /// The system's fonts, loaded once: every canvas shapes through it.
 ///
@@ -84,6 +95,30 @@ fn at_alpha(channel: u8, alpha: u8) -> u8 {
     ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
 }
 
+/// The families the fonts registered with [`NativeCanvas2D::register_font_as`]
+/// go by, lowercased, to the families their bytes name themselves: a
+/// `FontFace`'s `family` is what names the font to a canvas, whatever the
+/// font calls itself.
+static FONT_ALIASES: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The font aliases, locked.
+fn font_aliases() -> MutexGuard<'static, HashMap<String, Vec<String>>> {
+    FONT_ALIASES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The TrueType or OpenType data of `bytes`: a WOFF or WOFF2 file
+/// decompressed, anything else as it is.
+fn font_data(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if matches!(bytes.get(..4), Some(b"wOFF" | b"wOF2")) {
+        nsh_core::woff::decode(&bytes)
+    } else {
+        Ok(bytes)
+    }
+}
+
 /// Parses a CSS color (`#f0a`, `#11223380`, `rgb(10, 20, 30)`,
 /// `rgba(10, 20, 30, 0.5)`, `hsl(..)`, `red`, `transparent`); `None` for
 /// what is not one, as a canvas ignores it.
@@ -103,9 +138,10 @@ fn color(rgba: Rgba) -> Color {
     Color::from_rgba8(r, g, b, a)
 }
 
-/// A finite `f64` as `f32`.
+/// A finite `f64` as a finite `f32`.
 fn finite(value: f64) -> Option<f32> {
-    value.is_finite().then_some(value as f32)
+    let value = value as f32;
+    value.is_finite().then_some(value)
 }
 
 /// The rectangle `(x, y, w, h)`: `None` for a negative or non-finite one.
@@ -223,9 +259,9 @@ impl FontSpec {
 
 /// The first of `families` the machine has, as the font system matches
 /// it: a generic family is itself, a name is the face's own spelling of
-/// it (`helvetica neue` is `Helvetica Neue`); `system-ui` is the system
-/// font where one is installed, else the sans-serif one; none found is
-/// the sans-serif one.
+/// it (`helvetica neue` is `Helvetica Neue`) or a family a registered font
+/// goes by (`FontFace`'s `family`), `system-ui` is the system font where one
+/// is installed, else the sans-serif one; none found is the sans-serif one.
 fn resolve_family(font_system: &FontSystem, families: &[FontFamily]) -> FamilyOwned {
     let installed = |name: &str| -> Option<String> {
         font_system
@@ -235,10 +271,18 @@ fn resolve_family(font_system: &FontSystem, families: &[FontFamily]) -> FamilyOw
             .find(|(family, _)| family.eq_ignore_ascii_case(name))
             .map(|(family, _)| family.clone())
     };
+    let as_named = |name: &str| {
+        installed(name).or_else(|| {
+            let aliases = font_aliases();
+            aliases
+                .get(&name.to_lowercase())
+                .and_then(|families| families.iter().find_map(|family| installed(family)))
+        })
+    };
     for family in families {
         match family {
             FontFamily::Named(name) => {
-                if let Some(found) = installed(name) {
+                if let Some(found) = as_named(name) {
                     return FamilyOwned::new(Family::Name(&found));
                 }
             }
@@ -656,6 +700,14 @@ fn transparent() -> Shader<'static> {
     Shader::SolidColor(Color::from_rgba8(0, 0, 0, 0))
 }
 
+/// How a drawing combines with the destination pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CompositeOp {
+    #[default]
+    SourceOver,
+    Copy,
+}
+
 /// The Canvas 2D drawing state a text needs.
 #[derive(Clone, Debug, PartialEq)]
 struct CanvasState {
@@ -674,6 +726,7 @@ struct CanvasState {
     shadow_offset_x: f32,
     shadow_offset_y: f32,
     letter_spacing: f32,
+    composite: CompositeOp,
 }
 
 impl Default for CanvasState {
@@ -694,6 +747,7 @@ impl Default for CanvasState {
             shadow_offset_x: 0.0,
             shadow_offset_y: 0.0,
             letter_spacing: 0.0,
+            composite: CompositeOp::SourceOver,
         }
     }
 }
@@ -899,6 +953,15 @@ impl TextRun {
             path: Some(PathBuilder::from_rect(rect)),
             images: Vec::new(),
             bounds: Some(rect),
+        }
+    }
+
+    /// A run of one path (the current path, for `fill` and `stroke`).
+    fn path(path: Path) -> Self {
+        TextRun {
+            bounds: Some(path.bounds()),
+            path: Some(path),
+            images: Vec::new(),
         }
     }
 }
@@ -1109,6 +1172,51 @@ fn bitmap_pixmap(
         Content::SubpixelMask => return None,
     }
     Pixmap::from_vec(data, IntSize::from_wh(width, height)?)
+}
+
+/// A sub-rectangle of `source`, premultiplied as it is: copied pixel for
+/// pixel when its edges are whole pixels, resampled otherwise.
+fn crop_pixmap(source: PixmapRef, sx: f32, sy: f32, sw: f32, sh: f32) -> Option<Pixmap> {
+    let whole = |value: f32| (value - value.round()).abs() < 0.001;
+    if whole(sx) && whole(sy) && whole(sw) && whole(sh) {
+        let (x, y) = (sx.round(), sy.round());
+        let (w, h) = (sw.round(), sh.round());
+        if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let (x, y, w, h) = (x as usize, y as usize, w as u32, h as u32);
+        if x + w as usize > source.width() as usize || y + h as usize > source.height() as usize {
+            return None;
+        }
+        let mut data = Vec::with_capacity(w as usize * h as usize * 4);
+        let stride = source.width() as usize * 4;
+        for row in y..y + h as usize {
+            let start = row * stride + x * 4;
+            data.extend_from_slice(&source.data()[start..start + w as usize * 4]);
+        }
+        Pixmap::from_vec(data, IntSize::from_wh(w, h)?)
+    } else {
+        let out_w = sw.ceil().max(1.0) as u32;
+        let out_h = sh.ceil().max(1.0) as u32;
+        let mut out = Pixmap::new(out_w, out_h)?;
+        let scale_x = out_w as f32 / sw;
+        let scale_y = out_h as f32 / sh;
+        let pattern = Transform::from_row(scale_x, 0.0, 0.0, scale_y, -sx * scale_x, -sy * scale_y);
+        let paint = Paint {
+            shader: Pattern::new(
+                source,
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                1.0,
+                pattern,
+            ),
+            anti_alias: false,
+            ..Paint::default()
+        };
+        let rect = Rect::from_xywh(0.0, 0.0, out_w as f32, out_h as f32)?;
+        out.fill_rect(rect, &paint, Transform::identity(), None);
+        Some(out)
+    }
 }
 
 /// Draws `run` into `pixmap` under `transform`: its path filled with
@@ -1341,6 +1449,8 @@ pub struct NativeCanvas2D {
     state: CanvasState,
     stack: Vec<CanvasState>,
     scale: ScaleContext,
+    /// The current path (`beginPath` .. `fill`, `stroke`), not of the state.
+    path: PathBuilder,
 }
 
 #[class]
@@ -1355,6 +1465,7 @@ impl NativeCanvas2D {
             state: CanvasState::default(),
             stack: Vec::new(),
             scale: ScaleContext::new(),
+            path: PathBuilder::new(),
         }
     }
 
@@ -1371,18 +1482,20 @@ impl NativeCanvas2D {
     }
 
     /// Resizes to `width` × `height` pixels, transparent again, and resets
-    /// the drawing state and the transform stack, as setting a canvas's
-    /// size does.
+    /// the drawing state, the transform stack and the current path, as
+    /// setting a canvas's size does.
     pub fn resize(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
         self.pixmap = Pixmap::new(width, height);
         self.state = CanvasState::default();
         self.stack.clear();
+        self.path = PathBuilder::new();
     }
 
     /// Saves the drawing state (the transform, the font and text settings,
-    /// the paints, the stroke and the shadow) onto the stack.
+    /// the paints, the stroke, the shadow and the composite operation) onto
+    /// the stack.
     pub fn save(&mut self) {
         self.stack.push(self.state.clone());
     }
@@ -1425,6 +1538,33 @@ impl NativeCanvas2D {
             finite(f),
         ) {
             self.state.transform = Transform::from_row(a, b, c, d, e, f);
+        }
+    }
+
+    /// Rotates the transform by `angle` radians, clockwise (a non-finite
+    /// angle is ignored).
+    pub fn rotate(&mut self, angle: f64) {
+        if let Some(angle) = finite(angle) {
+            self.state.transform = self.state.transform.pre_rotate(angle.to_degrees());
+        }
+    }
+
+    /// Multiplies the transform by the matrix `[a c e; b d f]` of
+    /// `transform`, so that what is drawn next is mapped by it and then by
+    /// the transform so far (a non-finite one is ignored).
+    pub fn transform(&mut self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+        if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+            finite(a),
+            finite(b),
+            finite(c),
+            finite(d),
+            finite(e),
+            finite(f),
+        ) {
+            self.state.transform = self
+                .state
+                .transform
+                .pre_concat(Transform::from_row(a, b, c, d, e, f));
         }
     }
 
@@ -1576,6 +1716,17 @@ impl NativeCanvas2D {
         f64::from(self.state.letter_spacing)
     }
 
+    /// `globalCompositeOperation`: `source-over` (the default) or `copy`
+    /// (the whole destination cleared and replaced by the new drawing);
+    /// another value is ignored, as a canvas ignores an unknown operation.
+    pub fn set_global_composite_operation(&mut self, op: String) {
+        match op.as_str() {
+            "source-over" => self.state.composite = CompositeOp::SourceOver,
+            "copy" => self.state.composite = CompositeOp::Copy,
+            _ => {}
+        }
+    }
+
     /// Clears a rectangle of the canvas to transparent, under the
     /// transform (a negative size clears nothing).
     pub fn clear_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
@@ -1608,6 +1759,164 @@ impl NativeCanvas2D {
         };
         let paint = self.state.fill.clone();
         self.draw_run(&TextRun::rect(rect), &paint, None);
+    }
+
+    /// Strokes a rectangle with `strokeStyle` and the line settings,
+    /// casting the shadow (a negative size strokes nothing).
+    pub fn stroke_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        let Some(rect) = rect_from(x, y, w, h) else {
+            return;
+        };
+        let paint = self.state.stroke.clone();
+        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+            return;
+        }
+        let stroke = self.state.stroke();
+        self.draw_run(&TextRun::rect(rect), &paint, Some(&stroke));
+    }
+
+    /// Draws the sub-rectangle `(sx, sy, sw, sh)` of another canvas into
+    /// `(dx, dy, dw, dh)` with `self.state.transform`, scaled bilinearly,
+    /// casting the shadow. Out-of-bounds source pixels are clipped (and the
+    /// destination adjusted to match); a non-finite or non-positive size
+    /// draws nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_canvas_2d(
+        &mut self,
+        source: &NativeCanvas2D,
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) {
+        if let Some(pixmap) = source.pixmap.as_ref() {
+            self.draw_pixmap_rect(pixmap.as_ref(), sx, sy, sw, sh, dx, dy, dw, dh);
+        }
+    }
+
+    /// Draws the sub-rectangle `(sx, sy, sw, sh)` of this canvas into
+    /// `(dx, dy, dw, dh)` with `self.state.transform`, copying the source
+    /// pixels first so the destination pixels do not race the source (the
+    /// bridge cannot lend a canvas to itself). Out-of-bounds source pixels
+    /// are clipped (and the destination adjusted to match); a non-finite or
+    /// non-positive size draws nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_self(
+        &mut self,
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) {
+        let source = self.pixmap.clone();
+        if let Some(pixmap) = source.as_ref() {
+            self.draw_pixmap_rect(pixmap.as_ref(), sx, sy, sw, sh, dx, dy, dw, dh);
+        }
+    }
+
+    /// Draws the sub-rectangle `(sx, sy, sw, sh)` of a decoded image into
+    /// `(dx, dy, dw, dh)` with `self.state.transform`, scaled bilinearly,
+    /// casting the shadow. The image's straight RGBA is premultiplied for
+    /// the canvas; out-of-bounds pixels are clipped as for `drawCanvas2D`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_image_bitmap(
+        &mut self,
+        source: &NativeImageBitmap,
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) {
+        let Ok(image) = source.pixels() else {
+            return;
+        };
+        if image.width() == 0 || image.height() == 0 {
+            return;
+        }
+        let mut data = Vec::with_capacity(image.as_raw().len());
+        for px in image.as_raw().as_chunks::<4>().0 {
+            let [r, g, b, a] = *px;
+            data.extend_from_slice(&[at_alpha(r, a), at_alpha(g, a), at_alpha(b, a), a]);
+        }
+        let Some(size) = IntSize::from_wh(image.width(), image.height()) else {
+            return;
+        };
+        let Some(pixmap) = Pixmap::from_vec(data, size) else {
+            return;
+        };
+        self.draw_pixmap_rect(pixmap.as_ref(), sx, sy, sw, sh, dx, dy, dw, dh);
+    }
+
+    /// Starts a new current path, replacing any before.
+    pub fn begin_path(&mut self) {
+        self.path = PathBuilder::new();
+    }
+
+    /// Starts a new subpath at `(x, y)` (a non-finite pair is ignored).
+    pub fn move_to(&mut self, x: f64, y: f64) {
+        if let (Some(x), Some(y)) = (finite(x), finite(y)) {
+            self.path.move_to(x, y);
+        }
+    }
+
+    /// Adds a line from the current point to `(x, y)` (a non-finite pair is
+    /// ignored).
+    pub fn line_to(&mut self, x: f64, y: f64) {
+        if let (Some(x), Some(y)) = (finite(x), finite(y)) {
+            self.path.line_to(x, y);
+        }
+    }
+
+    /// Adds a closed rectangle to the current path (a negative or
+    /// non-finite size is ignored).
+    pub fn rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        if let Some(rect) = rect_from(x, y, w, h) {
+            self.path.push_rect(rect);
+        }
+    }
+
+    /// Closes the current subpath.
+    pub fn close_path(&mut self) {
+        self.path.close();
+    }
+
+    /// Fills the current path with `fillStyle`, casting the shadow; the
+    /// path stays current.
+    pub fn fill(&mut self) {
+        let Some(path) = self.path.clone().finish() else {
+            return;
+        };
+        let paint = self.state.fill.clone();
+        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+            return;
+        }
+        self.draw_run(&TextRun::path(path), &paint, None);
+    }
+
+    /// Strokes the current path with `strokeStyle` and the line settings,
+    /// casting the shadow; the path stays current.
+    pub fn stroke(&mut self) {
+        let Some(path) = self.path.clone().finish() else {
+            return;
+        };
+        let paint = self.state.stroke.clone();
+        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+            return;
+        }
+        let stroke = self.state.stroke();
+        self.draw_run(&TextRun::path(path), &paint, Some(&stroke));
     }
 
     /// Measures `text` as `fillText` would draw it, in user space (the
@@ -1662,19 +1971,54 @@ impl NativeCanvas2D {
         out
     }
 
-    /// Registers a font from its bytes (a TrueType, OpenType or WOFF file,
-    /// or a collection), for `font` to name by family; the number of faces
-    /// loaded. Throws when the bytes are no font.
+    /// Registers a font from its bytes (a TrueType, OpenType or WOFF/WOFF2
+    /// file, or a collection), for `font` to name by family; the number of
+    /// faces loaded. Throws when the bytes are no font.
     pub fn register_font(bytes: Vec<u8>) -> Result<u32, String> {
+        let data = font_data(bytes)?;
         let mut font_system = font_system();
         let db = font_system.db_mut();
         let before = db.len();
-        db.load_font_data(bytes);
+        db.load_font_data(data);
         let loaded = db.len() - before;
         (loaded > 0).then_some(loaded as u32).ok_or_else(|| {
             "the bytes are not a font (TrueType, OpenType or a collection), or are broken"
                 .to_owned()
         })
+    }
+
+    /// Registers a font from its bytes under the name `family` (a
+    /// `FontFace`'s `family`), whatever the font calls itself: a TrueType,
+    /// OpenType, WOFF or WOFF2 file, or a collection. `font` naming
+    /// `family` (trimmed, case-insensitive) finds the loaded faces; the
+    /// number of faces loaded. Throws when the bytes are no font.
+    pub fn register_font_as(family: String, bytes: Vec<u8>) -> Result<u32, String> {
+        let data = font_data(bytes)?;
+        let alias = family.trim().to_lowercase();
+        let mut font_system = font_system();
+        let db = font_system.db_mut();
+        let before: HashSet<_> = db.faces().map(|face| face.id).collect();
+        let before_len = db.len();
+        db.load_font_data(data);
+        let loaded = db.len() - before_len;
+        if loaded == 0 {
+            return Err(
+                "the bytes are not a font (TrueType, OpenType, WOFF or WOFF2, or a collection), or are broken"
+                    .to_owned(),
+            );
+        }
+        let mut families: Vec<String> = Vec::new();
+        for face in db.faces().filter(|face| !before.contains(&face.id)) {
+            for (name, _) in &face.families {
+                if !families.iter().any(|known| known == name) {
+                    families.push(name.clone());
+                }
+            }
+        }
+        if !alias.is_empty() && !families.is_empty() {
+            font_aliases().insert(alias, families);
+        }
+        Ok(loaded as u32)
     }
 
     /// Whether the machine's fonts were found (one without any needs
@@ -1718,6 +2062,127 @@ impl NativeCanvas2D {
             }
             _ => Err("the canvas is 0 × 0: nothing to copy".to_owned()),
         }
+    }
+
+    /// Blits the sub-rectangle `(sx, sy, sw, sh)` of `source` into
+    /// `(dx, dy, dw, dh)` under the canvas transform, casting the shadow.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_pixmap_rect(
+        &mut self,
+        source: PixmapRef,
+        sx: f64,
+        sy: f64,
+        sw: f64,
+        sh: f64,
+        dx: f64,
+        dy: f64,
+        dw: f64,
+        dh: f64,
+    ) {
+        if self.pixmap.is_none() {
+            return;
+        }
+        let (Some(sx), Some(sy), Some(sw), Some(sh), Some(dx), Some(dy), Some(dw), Some(dh)) = (
+            finite(sx),
+            finite(sy),
+            finite(sw),
+            finite(sh),
+            finite(dx),
+            finite(dy),
+            finite(dw),
+            finite(dh),
+        ) else {
+            return;
+        };
+        if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
+            return;
+        }
+        let (src_w, src_h) = (source.width() as f32, source.height() as f32);
+        if src_w <= 0.0 || src_h <= 0.0 {
+            return;
+        }
+        let left = sx.max(0.0);
+        let top = sy.max(0.0);
+        let right = (sx + sw).min(src_w);
+        let bottom = (sy + sh).min(src_h);
+        if right <= left || bottom <= top {
+            return;
+        }
+        let u0 = (left - sx) / sw;
+        let u1 = (right - sx) / sw;
+        let v0 = (top - sy) / sh;
+        let v1 = (bottom - sy) / sh;
+        let (adj_dx, adj_dy) = (dx + u0 * dw, dy + v0 * dh);
+        let (adj_dw, adj_dh) = ((u1 - u0) * dw, (v1 - v0) * dh);
+        if ![adj_dx, adj_dy, adj_dw, adj_dh]
+            .iter()
+            .all(|value| value.is_finite())
+            || adj_dw <= 0.0
+            || adj_dh <= 0.0
+        {
+            return;
+        }
+        let Some(cropped) = crop_pixmap(source, left, top, right - left, bottom - top) else {
+            return;
+        };
+        let cw = cropped.width() as f32;
+        let ch = cropped.height() as f32;
+        let local_to_user = Transform::from_row(adj_dw / cw, 0.0, 0.0, adj_dh / ch, adj_dx, adj_dy);
+        if !local_to_user.is_finite() {
+            return;
+        }
+        let paint = PixmapPaint {
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        let NativeCanvas2D {
+            pixmap: Some(pixmap),
+            state,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if state.composite == CompositeOp::Copy {
+            pixmap.fill(Color::TRANSPARENT);
+        }
+        if state.shadow_color[3] > 0 {
+            let sigma = state.shadow_blur / 2.0;
+            let pad = blur_extent(sigma) + 1.0;
+            if let Some(bounds) = Rect::from_xywh(adj_dx, adj_dy, adj_dw, adj_dh)
+                && let Some((x, y, width, height)) = shadow_region(
+                    bounds,
+                    state.transform,
+                    (state.shadow_offset_x, state.shadow_offset_y),
+                    pad,
+                    (pixmap.width() as f32, pixmap.height() as f32),
+                )
+                && let Some(mut plane) = Pixmap::new(width, height)
+            {
+                let transform = state
+                    .transform
+                    .post_translate(
+                        state.shadow_offset_x - x as f32,
+                        state.shadow_offset_y - y as f32,
+                    )
+                    .pre_concat(local_to_user);
+                plane.draw_pixmap(0, 0, cropped.as_ref(), &paint, transform, None);
+                let mut alpha: Vec<u8> = plane.pixels().iter().map(|px| px.alpha()).collect();
+                blur_alpha(&mut alpha, width as usize, height as usize, sigma);
+                if let Some(shadow) = shadow_pixmap(&alpha, width, height, state.shadow_color) {
+                    pixmap.draw_pixmap(
+                        x,
+                        y,
+                        shadow.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+        let transform = state.transform.pre_concat(local_to_user);
+        pixmap.draw_pixmap(0, 0, cropped.as_ref(), &paint, transform, None);
     }
 
     /// `text` measured at the origin (see [`Self::measure_text`]).
@@ -1806,6 +2271,9 @@ impl NativeCanvas2D {
         let Some(bounds) = run.bounds else {
             return;
         };
+        if state.composite == CompositeOp::Copy {
+            pixmap.fill(Color::TRANSPARENT);
+        }
         if state.shadow_color[3] > 0 {
             let sigma = state.shadow_blur / 2.0;
             let pad = blur_extent(sigma) + 1.0;
@@ -1853,6 +2321,43 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+
+    /// A raw TrueType/OpenType font from the system database and one of
+    /// its families, for tests that must work on macOS and Linux alike:
+    /// prefers Arial when installed, else the first single-face sfnt.
+    fn system_sfnt() -> (Vec<u8>, String) {
+        let font_system = font_system();
+        let mut fallback: Option<(Vec<u8>, String)> = None;
+        for face in font_system.db().faces() {
+            let bytes = match &face.source {
+                cosmic_text::fontdb::Source::Binary(data) => data.as_ref().as_ref().to_vec(),
+                cosmic_text::fontdb::Source::File(path) => match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => continue,
+                },
+                cosmic_text::fontdb::Source::SharedFile(_, data) => data.as_ref().as_ref().to_vec(),
+            };
+            if bytes.len() < 4 {
+                continue;
+            }
+            let sfnt = matches!(&bytes[..4], [0, 1, 0, 0] | [b'O', b'T', b'T', b'O']);
+            if !sfnt {
+                continue;
+            }
+            let family = face
+                .families
+                .first()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| "sans-serif".to_owned());
+            if family.eq_ignore_ascii_case("Arial") {
+                return (bytes, family);
+            }
+            if fallback.is_none() {
+                fallback = Some((bytes, family));
+            }
+        }
+        fallback.expect("a system TrueType or OpenType font")
+    }
 
     /// A canvas with a font, 32px Arial unless said (a font every Mac has,
     /// whose metrics these tests lean on: 2048 units per em, rising 1854
@@ -3109,10 +3614,355 @@ mod tests {
     fn a_font_is_registered_from_its_bytes() {
         assert!(NativeCanvas2D::register_font(vec![0, 1, 2, 3]).is_err());
         assert!(NativeCanvas2D::register_font(Vec::new()).is_err());
-        let arial = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").expect("Arial");
-        let loaded = NativeCanvas2D::register_font(arial).expect("Arial loads");
+        let (font, family) = system_sfnt();
+        let loaded = NativeCanvas2D::register_font(font).expect("the font loads");
         assert_eq!(loaded, 1);
-        let canvas = canvas(8, 8, "16px Arial");
+        let canvas = canvas(8, 8, &format!("16px \"{family}\""));
         assert!(metric(&measured(&canvas, "Hello"), "width") > 30.0);
+    }
+
+    /// A 4 × 4 canvas of four opaque quadrants: red, green, blue, yellow.
+    fn quadrants() -> NativeCanvas2D {
+        let mut canvas = NativeCanvas2D::new(4, 4);
+        canvas.set_fill_color("red".to_owned());
+        canvas.fill_rect(0.0, 0.0, 2.0, 2.0);
+        canvas.set_fill_color("lime".to_owned());
+        canvas.fill_rect(2.0, 0.0, 2.0, 2.0);
+        canvas.set_fill_color("blue".to_owned());
+        canvas.fill_rect(0.0, 2.0, 2.0, 2.0);
+        canvas.set_fill_color("yellow".to_owned());
+        canvas.fill_rect(2.0, 2.0, 2.0, 2.0);
+        canvas
+    }
+
+    /// Wraps TrueType/OpenType bytes as an uncompressed WOFF 1 file (each
+    /// table stored as it is, its `compLength` equal to its `origLength`).
+    fn woff1_from_sfnt(font: &[u8]) -> Vec<u8> {
+        let u16_at = |at: usize| u16::from_be_bytes(font[at..at + 2].try_into().unwrap());
+        let u32_at = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap());
+        let num_tables = usize::from(u16_at(4));
+        let mut tables = Vec::with_capacity(num_tables);
+        for i in 0..num_tables {
+            let record = 12 + i * 16;
+            let tag = font[record..record + 4].to_vec();
+            let checksum = u32_at(record + 4);
+            let offset = u32_at(record + 8) as usize;
+            let length = u32_at(record + 12) as usize;
+            tables.push((tag, checksum, &font[offset..offset + length]));
+        }
+        tables.sort_by(|a, b| a.0.cmp(&b.0));
+        let header_len = 44 + tables.len() * 20;
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for (_, _, bytes) in &tables {
+            offsets.push(header_len + data.len());
+            data.extend_from_slice(bytes);
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+        }
+        let total_len = header_len + data.len();
+        let mut woff = Vec::with_capacity(total_len);
+        woff.extend_from_slice(b"wOFF");
+        woff.extend_from_slice(&font[..4]);
+        woff.extend_from_slice(&(total_len as u32).to_be_bytes());
+        woff.extend_from_slice(&(tables.len() as u16).to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&(font.len() as u32).to_be_bytes());
+        woff.extend_from_slice(&1u16.to_be_bytes());
+        woff.extend_from_slice(&0u16.to_be_bytes());
+        woff.extend_from_slice(&[0u8; 20]);
+        for ((tag, checksum, bytes), offset) in tables.iter().zip(offsets) {
+            woff.extend_from_slice(tag);
+            woff.extend_from_slice(&(offset as u32).to_be_bytes());
+            woff.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            woff.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            woff.extend_from_slice(&checksum.to_be_bytes());
+        }
+        woff.extend_from_slice(&data);
+        assert_eq!(woff.len(), total_len);
+        woff
+    }
+
+    /// WOFF 1 and WOFF 2 fonts decode before registration, and a family a
+    /// font is registered under finds it whatever it calls itself.
+    #[test]
+    fn woff_fonts_decode_and_families_alias() {
+        assert!(NativeCanvas2D::register_font(b"wOFF".to_vec()).is_err());
+        assert!(NativeCanvas2D::register_font(b"wOFFnot-a-font".to_vec()).is_err());
+        assert!(NativeCanvas2D::register_font(b"wOF2not-a-font".to_vec()).is_err());
+        assert!(NativeCanvas2D::register_font_as("Broken".to_owned(), b"wOFF".to_vec()).is_err());
+        let (sfnt, family) = system_sfnt();
+        let woff = woff1_from_sfnt(&sfnt);
+        assert_eq!(&woff[..4], b"wOFF");
+        assert_eq!(
+            NativeCanvas2D::register_font(woff.clone()).expect("WOFF loads"),
+            1
+        );
+        assert_eq!(
+            NativeCanvas2D::register_font_as("  Nsh WOFF Alias  ".to_owned(), woff)
+                .expect("WOFF alias loads"),
+            1
+        );
+        let aliased = canvas(8, 8, "16px nsh woff alias");
+        let plain = canvas(8, 8, &format!("16px \"{family}\""));
+        let aliased_width = metric(&measured(&aliased, "Hello"), "width");
+        let plain_width = metric(&measured(&plain, "Hello"), "width");
+        assert!(aliased_width > 30.0, "width {aliased_width}");
+        assert!(
+            near(aliased_width, plain_width, 0.01),
+            "alias width {aliased_width} is {family}'s {plain_width}"
+        );
+
+        let outfit = std::path::Path::new(
+            ".cache/pixi-visual-v8.24.0/tests/visual/assets/fonts/outfit.woff2",
+        );
+        if outfit.exists() {
+            let bytes = std::fs::read(outfit).expect("outfit.woff2");
+            assert_eq!(&bytes[..4], b"wOF2");
+            assert!(
+                NativeCanvas2D::register_font(bytes.clone()).expect("WOFF2 loads") >= 1,
+                "outfit.woff2 loads"
+            );
+            assert!(
+                NativeCanvas2D::register_font_as("Nsh Outfit Alias".to_owned(), bytes)
+                    .expect("WOFF2 alias loads")
+                    >= 1
+            );
+            let aliased = canvas(8, 8, "32px Nsh Outfit Alias");
+            assert!(metric(&measured(&aliased, "Hello"), "width") > 0.0);
+        }
+    }
+
+    /// `rotate` and `transform` multiply the canvas transform in order;
+    /// non-finite arguments are ignored.
+    #[test]
+    fn rotate_and_transform_follow_canvas_order() {
+        let mut canvas = NativeCanvas2D::new(20, 20);
+        canvas.translate(10.0, 10.0);
+        canvas.rotate(std::f64::consts::FRAC_PI_2);
+        canvas.fill_rect(-5.0, -2.0, 10.0, 4.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 20, 10, 6), [0, 0, 0, 255], "rotated upright");
+        assert_eq!(pixel(&rgba, 20, 6, 10), [0, 0, 0, 0], "not horizontal");
+
+        let mut canvas = NativeCanvas2D::new(20, 20);
+        canvas.translate(10.0, 0.0);
+        canvas.transform(0.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+        canvas.fill_rect(2.0, 3.0, 4.0, 4.0);
+        let rgba = canvas.rgba();
+        assert_eq!(
+            pixel(&rgba, 20, 15, 4),
+            [0, 0, 0, 255],
+            "swapped then translated"
+        );
+        assert_eq!(pixel(&rgba, 20, 4, 4), [0, 0, 0, 0]);
+
+        let mut canvas = NativeCanvas2D::new(20, 20);
+        canvas.rotate(f64::NAN);
+        canvas.transform(f64::INFINITY, 0.0, 0.0, 1.0, 0.0, 0.0);
+        canvas.fill_rect(2.0, 3.0, 4.0, 4.0);
+        assert_eq!(pixel(&canvas.rgba(), 20, 3, 4), [0, 0, 0, 255]);
+
+        // The path and stroke share the same transform.
+        let mut canvas = NativeCanvas2D::new(12, 12);
+        canvas.translate(1.0, 1.0);
+        canvas.transform(0.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+        canvas.set_fill_color("red".to_owned());
+        canvas.begin_path();
+        canvas.rect(1.0, 2.0, 3.0, 3.0);
+        canvas.fill();
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 12, 4, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 12, 3, 1), [0, 0, 0, 0]);
+    }
+
+    /// `drawCanvas2D` crops, scales, clips and transforms a canvas, and
+    /// draws nothing for empty or non-finite arguments.
+    #[test]
+    fn draw_canvas_2d_crops_scales_clips_and_transforms() {
+        let source = quadrants();
+        let mut scaled = NativeCanvas2D::new(8, 8);
+        scaled.draw_canvas_2d(&source, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 8.0, 8.0);
+        let rgba = scaled.rgba();
+        assert_eq!(pixel(&rgba, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 8, 6, 1), [0, 255, 0, 255]);
+        assert_eq!(pixel(&rgba, 8, 1, 6), [0, 0, 255, 255]);
+        assert_eq!(pixel(&rgba, 8, 6, 6), [255, 255, 0, 255]);
+
+        let mut cropped = NativeCanvas2D::new(4, 4);
+        cropped.draw_canvas_2d(&source, 2.0, 0.0, 2.0, 2.0, 0.0, 0.0, 4.0, 4.0);
+        let rgba = cropped.rgba();
+        assert_eq!(pixel(&rgba, 4, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(&rgba, 4, 3, 3), [0, 255, 0, 255]);
+
+        let mut transformed = NativeCanvas2D::new(10, 10);
+        transformed.translate(2.0, 2.0);
+        transformed.scale(2.0, 2.0);
+        transformed.draw_canvas_2d(&source, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 2.0, 2.0);
+        let rgba = transformed.rgba();
+        assert_eq!(pixel(&rgba, 10, 3, 3), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 10, 1, 1), [0, 0, 0, 0]);
+        assert_eq!(pixel(&rgba, 10, 7, 7), [0, 0, 0, 0]);
+
+        // Out-of-bounds source pixels clip, and the destination shifts to match.
+        let mut clipped = NativeCanvas2D::new(4, 4);
+        clipped.draw_canvas_2d(&source, -2.0, 0.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0);
+        let rgba = clipped.rgba();
+        assert_eq!(pixel(&rgba, 4, 1, 1), [0, 0, 0, 0], "outside the source");
+        assert_eq!(pixel(&rgba, 4, 3, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 4, 3, 3), [0, 0, 255, 255]);
+
+        let mut safe = NativeCanvas2D::new(4, 4);
+        safe.draw_canvas_2d(&source, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0);
+        safe.draw_canvas_2d(&source, f64::NAN, 0.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0);
+        safe.draw_canvas_2d(&source, 0.0, f64::INFINITY, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0);
+        safe.draw_canvas_2d(&source, 0.0, 0.0, 4.0, 4.0, 0.0, 0.0, 0.0, 0.0);
+        safe.draw_canvas_2d(&source, 99.0, 99.0, 4.0, 4.0, 0.0, 0.0, 4.0, 4.0);
+        assert!(
+            safe.rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 0])
+        );
+    }
+
+    /// `drawCanvas2D` casts its shadow; a 0 × 0 canvas ignores it.
+    #[test]
+    fn draw_canvas_2d_casts_the_shadow() {
+        let mut source = NativeCanvas2D::new(2, 2);
+        source.set_fill_color("red".to_owned());
+        source.fill_rect(0.0, 0.0, 2.0, 2.0);
+        let mut canvas = NativeCanvas2D::new(8, 8);
+        canvas.set_shadow("blue".to_owned(), 0.0, 4.0, 4.0);
+        canvas.draw_canvas_2d(&source, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 8, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 8, 5, 5), [0, 0, 255, 255]);
+
+        let mut empty = NativeCanvas2D::new(0, 0);
+        empty.set_shadow("blue".to_owned(), 2.0, 1.0, 1.0);
+        empty.draw_canvas_2d(&source, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 2.0);
+        assert!(empty.rgba().is_empty());
+    }
+
+    /// `drawImageBitmap` premultiplies straight RGBA and draws under the
+    /// transform, clipping and ignoring invalid arguments safely.
+    #[test]
+    fn draw_image_bitmap_premultiplies_and_draws() {
+        let bitmap = NativeImageBitmap::from_rgba(2, 1, vec![255, 0, 0, 128, 0, 255, 0, 255])
+            .expect("a bitmap");
+        let mut canvas = NativeCanvas2D::new(4, 2);
+        canvas.draw_image_bitmap(&bitmap, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0);
+        let raw = canvas.pixmap.as_ref().expect("a pixmap").data();
+        assert_eq!(&raw[0..4], &[128, 0, 0, 128], "premultiplied red");
+        assert_eq!(&raw[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&raw[8..12], &[0, 0, 0, 0]);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 4, 0, 0), [255, 0, 0, 128], "straight output");
+        assert_eq!(pixel(&rgba, 4, 1, 0), [0, 255, 0, 255]);
+
+        let mut transformed = NativeCanvas2D::new(8, 8);
+        transformed.translate(2.0, 2.0);
+        transformed.scale(2.0, 2.0);
+        transformed.draw_image_bitmap(&bitmap, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+        let rgba = transformed.rgba();
+        assert_eq!(pixel(&rgba, 8, 3, 3), [0, 255, 0, 255]);
+        assert_eq!(pixel(&rgba, 8, 7, 7), [0, 0, 0, 0]);
+
+        let mut safe = NativeCanvas2D::new(4, 4);
+        safe.draw_image_bitmap(&bitmap, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0);
+        safe.draw_image_bitmap(&bitmap, f64::NAN, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0);
+        safe.draw_image_bitmap(&bitmap, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2.0);
+        safe.draw_image_bitmap(&bitmap, 50.0, 50.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0);
+        assert!(
+            safe.rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 0])
+        );
+        let mut closed = NativeImageBitmap::from_rgba(1, 1, vec![1, 2, 3, 4]).expect("a bitmap");
+        closed.close();
+        safe.draw_image_bitmap(&closed, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0);
+        assert!(
+            safe.rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 0])
+        );
+    }
+
+    /// `strokeRect`, the current path (`beginPath` .. `fill`/`stroke`) and
+    /// `rect` draw with strokes and paints; non-finite coordinates are
+    /// ignored and the path stays current after filling or stroking.
+    #[test]
+    fn stroke_rect_and_paths_draw() {
+        let mut canvas = NativeCanvas2D::new(20, 20);
+        canvas.set_stroke_color("red".to_owned());
+        canvas.set_line_width(2.0);
+        canvas.stroke_rect(4.0, 4.0, 10.0, 10.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 20, 4, 9), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 20, 13, 9), [255, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 20, 9, 9), [0, 0, 0, 0], "hollow");
+
+        let mut canvas = NativeCanvas2D::new(10, 10);
+        canvas.begin_path();
+        canvas.move_to(2.0, 2.0);
+        canvas.line_to(8.0, 2.0);
+        canvas.line_to(8.0, 8.0);
+        canvas.line_to(2.0, 8.0);
+        canvas.close_path();
+        canvas.fill();
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 10, 5, 5), [0, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 10, 1, 1), [0, 0, 0, 0]);
+        // The path is still current: stroking draws its outline too.
+        canvas.set_stroke_color("red".to_owned());
+        canvas.set_line_width(2.0);
+        canvas.stroke();
+        assert_eq!(pixel(&canvas.rgba(), 10, 2, 5)[0], 255);
+
+        let mut canvas = NativeCanvas2D::new(12, 12);
+        canvas.set_stroke_color("lime".to_owned());
+        canvas.set_line_width(2.0);
+        canvas.begin_path();
+        canvas.rect(2.0, 2.0, 8.0, 8.0);
+        canvas.stroke();
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 12, 2, 6), [0, 255, 0, 255]);
+        assert_eq!(pixel(&rgba, 12, 6, 6), [0, 0, 0, 0]);
+
+        let mut canvas = NativeCanvas2D::new(10, 10);
+        canvas.set_stroke_color("blue".to_owned());
+        canvas.set_line_width(2.0);
+        canvas.begin_path();
+        canvas.move_to(1.0, 5.0);
+        canvas.line_to(9.0, 5.0);
+        canvas.stroke();
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 10, 5, 5), [0, 0, 255, 255]);
+        assert_eq!(pixel(&rgba, 10, 5, 1), [0, 0, 0, 0]);
+
+        let mut empty = NativeCanvas2D::new(8, 8);
+        empty.begin_path();
+        empty.move_to(f64::NAN, 2.0);
+        empty.line_to(f64::INFINITY, 3.0);
+        empty.rect(f64::NAN, 0.0, 3.0, 3.0);
+        empty.rect(0.0, 0.0, -3.0, 3.0);
+        empty.close_path();
+        empty.fill();
+        empty.stroke();
+        assert!(
+            empty
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 0])
+        );
     }
 }

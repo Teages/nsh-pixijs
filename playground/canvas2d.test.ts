@@ -8,11 +8,14 @@
 // tests skip, as the probe's surface test does.
 
 import type { NshTextMetrics } from 'nsh-pixijs'
-import { ensurePixiRuntime, getInstalledFontFamilies, NshCanvasGradient, NshCanvasRenderingContext2D, registerFont, VirtualCanvas } from 'nsh-pixijs'
+import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, NshCanvasGradient, NshCanvasRenderingContext2D, registerFont, VirtualCanvas } from 'nsh-pixijs'
 import { NativeCanvas2D } from 'nsh-pixijs/native'
 import { beforeAll, expect, test } from 'nsh/test'
 import { BitmapFont, BitmapFontManager, BitmapText, CanvasTextGenerator, CanvasTextMetrics, DOMAdapter, FillGradient, Text, TextStyle } from 'pixi.js'
 import { GRADIENT_TEXT } from './pixi-scene'
+
+/** A 2 × 2 PNG: red, green on the top row, blue, a transparent texel on the bottom. */
+const QUAD_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR42mP4z8DwHwyBNAgwAABIyQj4xTT9BQAAAABJRU5ErkJggg=='
 
 /** Whether this engine has the native module: a headless run's does; under `--target` it runs in the app alone. */
 let native = false
@@ -283,8 +286,8 @@ test('a stroke, a shadow and gradients reach the canvas as pixi.js sets them, th
   expect(pixelsOf(disc, 50, 20, 1, 1)[0]![0]).toBeGreaterThan(100)
   expect(() => context.createRadialGradient(0, 0, -1, 0, 0, 1)).toThrow(RangeError)
 
-  // What the canvas has no call for says so.
-  expect(() => context.drawImage()).toThrow(/drawImage/)
+  // What the canvas has no call for says so (and drawImage refuses no source).
+  expect(() => (context.drawImage as (...args: unknown[]) => void)()).toThrow(/drawImage/)
   expect(() => context.createPattern()).toThrow(/createPattern/)
   expect(() => context.fillText('a', 0, 0, 10)).toThrow(/maxWidth/)
 })
@@ -607,5 +610,302 @@ test('a TextMetrics as the DOM\'s has its seven fields, and a font registers fro
   // No font in these bytes: the canvas says so, and nothing is registered.
   const families = getInstalledFontFamilies().length
   expect(() => registerFont(new Uint8Array([1, 2, 3, 4]))).toThrow(/font/)
+  expect(getInstalledFontFamilies()).toHaveLength(families)
+})
+
+test('rotate, transform, strokeRect and the current path draw as a canvas does', () => {
+  if (!native)
+    return
+  const { context } = canvasOf(60, 60)
+
+  // strokeRect: the border takes the stroke, the middle stays transparent.
+  context.strokeStyle = '#ff0000'
+  context.lineWidth = 4
+  context.strokeRect(10, 10, 20, 20)
+  const bordered = context.getImageData(0, 0, 60, 60)
+  expect(count(bordered, p => nearColor(p, [255, 0, 0], 30))).toBeGreaterThan(40)
+  expect(pixelsOf(context.getImageData(20, 20, 1, 1), 0, 0, 1, 1)).toEqual([
+    [0, 0, 0, 0],
+  ])
+
+  // A closed path filled: inside the triangle painted, outside transparent.
+  context.clearRect(0, 0, 60, 60)
+  context.fillStyle = '#00ff00'
+  context.beginPath()
+  context.moveTo(5, 5)
+  context.lineTo(25, 5)
+  context.lineTo(15, 25)
+  context.closePath()
+  context.fill()
+  const triangle = context.getImageData(0, 0, 60, 60)
+  expect(nearColor(pixelsOf(triangle, 15, 10, 1, 1)[0]!, [0, 255, 0])).toBe(true)
+  expect(pixelsOf(triangle, 2, 2, 1, 1)[0]![3]).toBe(0)
+
+  // A path stroked, and a rectangle path filled.
+  context.clearRect(0, 0, 60, 60)
+  context.strokeStyle = '#0000ff'
+  context.lineWidth = 3
+  context.beginPath()
+  context.moveTo(5, 50)
+  context.lineTo(55, 50)
+  context.stroke()
+  expect(count(context.getImageData(0, 0, 60, 60), p => nearColor(p, [0, 0, 255], 30))).toBeGreaterThan(60)
+  context.clearRect(0, 0, 60, 60)
+  context.fillStyle = '#ffff00'
+  context.beginPath()
+  context.rect(5, 5, 10, 10)
+  context.fill()
+  expect(nearColor(pixelsOf(context.getImageData(0, 0, 60, 60), 10, 10, 1, 1)[0]!, [255, 255, 0])).toBe(true)
+
+  // rotate: a horizontal bar drawn under a quarter turn is vertical.
+  context.clearRect(0, 0, 60, 60)
+  context.save()
+  context.translate(30, 30)
+  context.rotate(Math.PI / 2)
+  context.fillStyle = '#ff00ff'
+  context.fillRect(-8, -4, 16, 8)
+  context.restore()
+  const rotated = context.getImageData(0, 0, 60, 60)
+  expect(nearColor(pixelsOf(rotated, 30, 34, 1, 1)[0]!, [255, 0, 255])).toBe(true)
+  expect(pixelsOf(rotated, 30, 18, 1, 1)[0]![3]).toBe(0)
+  expect(pixelsOf(rotated, 18, 30, 1, 1)[0]![3]).toBe(0)
+
+  // transform: scaled 2× and moved 10, 10.
+  context.clearRect(0, 0, 60, 60)
+  context.save()
+  context.transform(2, 0, 0, 2, 10, 10)
+  context.fillStyle = '#00ffff'
+  context.fillRect(0, 0, 5, 5)
+  context.restore()
+  const scaled = context.getImageData(0, 0, 60, 60)
+  expect(nearColor(pixelsOf(scaled, 15, 15, 1, 1)[0]!, [0, 255, 255])).toBe(true)
+  expect(pixelsOf(scaled, 8, 8, 1, 1)[0]![3]).toBe(0)
+})
+
+test('drawImage draws another VirtualCanvas (3, 5 and 9 arguments) and an ImageBitmap, and refuses unsupported sources', async () => {
+  if (!native)
+    return
+  const source = canvasOf(10, 10)
+  source.context.fillStyle = '#ff0000'
+  source.context.fillRect(0, 0, 5, 10)
+  source.context.fillStyle = '#0000ff'
+  source.context.fillRect(5, 0, 5, 10)
+  const dest = canvasOf(30, 30)
+
+  // 9 arguments: the red left half cropped and scaled 2× into the middle.
+  dest.context.drawImage(source.canvas, 0, 0, 5, 10, 10, 10, 10, 20)
+  let image = dest.context.getImageData(0, 0, 30, 30)
+  expect(nearColor(pixelsOf(image, 15, 20, 1, 1)[0]!, [255, 0, 0], 10)).toBe(true)
+  expect(pixelsOf(image, 21, 20, 1, 1)[0]![3]).toBe(0)
+
+  // 5 arguments: the whole source at its own size at (0, 0).
+  dest.context.clearRect(0, 0, 30, 30)
+  dest.context.drawImage(source.canvas, 0, 0, 10, 10)
+  image = dest.context.getImageData(0, 0, 30, 30)
+  expect(nearColor(pixelsOf(image, 2, 5, 1, 1)[0]!, [255, 0, 0], 5)).toBe(true)
+  expect(nearColor(pixelsOf(image, 7, 5, 1, 1)[0]!, [0, 0, 255], 5)).toBe(true)
+
+  // 3 arguments: the whole source at (5, 5).
+  dest.context.clearRect(0, 0, 30, 30)
+  dest.context.drawImage(source.canvas, 5, 5)
+  image = dest.context.getImageData(0, 0, 30, 30)
+  expect(nearColor(pixelsOf(image, 7, 10, 1, 1)[0]!, [255, 0, 0], 5)).toBe(true)
+  expect(nearColor(pixelsOf(image, 12, 10, 1, 1)[0]!, [0, 0, 255], 5)).toBe(true)
+
+  // An ImageBitmap (the 2 × 2 PNG decoded in Rust), texel for texel.
+  const bitmap = await createImageBitmap(new Blob([
+    Uint8Array.from(atob(QUAD_PNG), char => char.charCodeAt(0)),
+  ]))
+  const bitmapDest = canvasOf(10, 10)
+  bitmapDest.context.drawImage(bitmap, 0, 0)
+  const quad = bitmapDest.context.getImageData(0, 0, 10, 10)
+  expect(pixelsOf(quad, 0, 0, 1, 1)).toEqual([
+    [255, 0, 0, 255],
+  ])
+  expect(pixelsOf(quad, 1, 0, 1, 1)).toEqual([
+    [0, 255, 0, 255],
+  ])
+  expect(pixelsOf(quad, 0, 1, 1, 1)).toEqual([
+    [0, 0, 255, 255],
+  ])
+  expect(pixelsOf(quad, 1, 1, 1, 1)[0]![3]).toBe(0)
+
+  // Anything else is a TypeError naming drawImage, as is a wrong argument count.
+  expect(() => (dest.context.drawImage as (...args: unknown[]) => void)()).toThrow(TypeError)
+  expect(() => dest.context.drawImage({} as never, 0, 0)).toThrow(/drawImage/)
+  expect(() => dest.context.drawImage(source.canvas, 1)).toThrow(/drawImage/)
+})
+
+test('drawImage copies a VirtualCanvas onto itself, keeping both the original and copied pixels', () => {
+  if (!native)
+    return
+  const { canvas, context } = canvasOf(30, 10)
+  context.fillStyle = '#ff0000'
+  context.fillRect(0, 0, 10, 10)
+  expect(() => context.drawImage(canvas, 0, 0, 10, 10, 12, 0, 10, 10)).not.toThrow()
+  const image = context.getImageData(0, 0, 30, 10)
+  expect(nearColor(pixelsOf(image, 5, 5, 1, 1)[0]!, [255, 0, 0])).toBe(true)
+  expect(nearColor(pixelsOf(image, 17, 5, 1, 1)[0]!, [255, 0, 0])).toBe(true)
+  expect(pixelsOf(image, 11, 5, 1, 1)[0]![3]).toBe(0)
+})
+
+test('globalCompositeOperation copy replaces the whole destination, and sequential trimmed Text fits do not inherit earlier ink', () => {
+  if (!native)
+    return
+  // copy replaces every destination pixel: outside the drawn source is transparent, and
+  // the transparent half of the source clears what was painted there before.
+  const source = canvasOf(4, 4)
+  source.context.fillStyle = '#00ff00'
+  source.context.fillRect(0, 0, 2, 4)
+  const dest = canvasOf(6, 4)
+  dest.context.fillStyle = '#ff0000'
+  dest.context.fillRect(0, 0, 6, 4)
+  expect(dest.context.globalCompositeOperation).toBe('source-over')
+  dest.context.globalCompositeOperation = 'copy'
+  expect(dest.context.globalCompositeOperation).toBe('copy')
+  dest.context.drawImage(source.canvas, 0, 0, 4, 4, 1, 0, 4, 4)
+  const copied = dest.context.getImageData(0, 0, 6, 4)
+  expect(pixelsOf(copied, 0, 0, 1, 1)[0]![3]).toBe(0)
+  expect(nearColor(pixelsOf(copied, 1, 2, 1, 1)[0]!, [0, 255, 0])).toBe(true)
+  expect(nearColor(pixelsOf(copied, 2, 2, 1, 1)[0]!, [0, 255, 0])).toBe(true)
+  expect(pixelsOf(copied, 4, 2, 1, 1)[0]![3]).toBe(0)
+  expect(pixelsOf(copied, 5, 2, 1, 1)[0]![3]).toBe(0)
+  // The operation is part of the saved state and reset with the canvas.
+  dest.context.globalCompositeOperation = 'source-over'
+  dest.context.save()
+  dest.context.globalCompositeOperation = 'copy'
+  dest.context.restore()
+  expect(dest.context.globalCompositeOperation).toBe('source-over')
+  dest.context.globalCompositeOperation = 'copy'
+  dest.context.globalCompositeOperation = 'multiply'
+  expect(dest.context.globalCompositeOperation).toBe('copy')
+  dest.canvas.width = 6
+  expect(dest.context.globalCompositeOperation).toBe('source-over')
+
+  // Two sequential trimmed texts share PixiJS's scratch canvas; the second one's
+  // copy draw must clear the first trim's ink and stroke border.
+  const style = new TextStyle({
+    fontFamily: 'Arial',
+    fontSize: 32,
+    fontWeight: 'bold',
+    fill: 0xFFFFFF,
+    trim: true,
+  })
+  const wide = new Text({ text: 'WWWWWWWW', style })
+  const narrow = new Text({ text: 'I', style })
+  expect(wide.width).toBeGreaterThan(100)
+  expect(narrow.width).toBeGreaterThan(0)
+  expect(narrow.width).toBeLessThan(wide.width / 2)
+  wide.destroy()
+  narrow.destroy()
+
+  const wideCanvas = CanvasTextGenerator.getCanvasAndContext({ text: 'WWWWWWWW', style, resolution: 1 })
+  // `frame` is PixiJS's shared temp rectangle: read it before the next trim overwrites it.
+  const wideFrameWidth = wideCanvas.frame.width
+  const wideFrameHeight = wideCanvas.frame.height
+  CanvasTextGenerator.returnCanvasAndContext(wideCanvas.canvasAndContext)
+  const narrowCanvas = CanvasTextGenerator.getCanvasAndContext({ text: 'I', style, resolution: 1 })
+  expect(narrowCanvas.frame.width).toBeLessThan(wideFrameWidth / 2)
+  expect(narrowCanvas.frame.width).toBeLessThan(20)
+  expect(narrowCanvas.frame.height).toBeLessThanOrEqual(wideFrameHeight)
+  CanvasTextGenerator.returnCanvasAndContext(narrowCanvas.canvasAndContext)
+})
+
+test('Image dispatches load and error events to onload/onerror and addEventListener listeners', async () => {
+  if (!native)
+    return
+  const loaded = new Image()
+  let onloadEvent: Event | undefined
+  let loadListenerEvent: Event | undefined
+  loaded.onload = (event) => {
+    onloadEvent = event
+  }
+  loaded.addEventListener('load', (event) => {
+    loadListenerEvent = event
+  })
+  loaded.src = `data:image/png;base64,${QUAD_PNG}`
+  await loaded.decode()
+  await Promise.resolve()
+  expect(loaded.complete).toBe(true)
+  expect(loaded.width).toBe(2)
+  expect(loaded.height).toBe(2)
+  expect(onloadEvent?.type).toBe('load')
+  expect(loadListenerEvent?.type).toBe('load')
+
+  const failed = new Image()
+  let onerrorEvent: Event | undefined
+  let errorListenerEvent: Event | undefined
+  failed.onerror = (event) => {
+    onerrorEvent = event
+  }
+  failed.addEventListener('error', (event) => {
+    errorListenerEvent = event
+  })
+  failed.src = 'data:image/png;base64,AQIDBA=='
+  await expect(failed.decode()).rejects.toThrow()
+  await Promise.resolve()
+  expect(failed.complete).toBe(true)
+  expect(onerrorEvent?.type).toBe('error')
+  expect(errorListenerEvent?.type).toBe('error')
+})
+
+test('pixi.js Text with style.trim finds its ink through drawImage and strokeRect', () => {
+  if (!native)
+    return
+  const style = new TextStyle({
+    fontFamily: 'Arial',
+    fontSize: 32,
+    fontWeight: 'bold',
+    fill: 0xFFFFFF,
+    trim: true,
+  })
+  const { canvasAndContext, frame } = CanvasTextGenerator.getCanvasAndContext({
+    text: 'Trim',
+    style,
+    resolution: 1,
+  })
+  const canvas = canvasAndContext.canvas as unknown as VirtualCanvas
+  const context = canvas.getContext('2d') as NshCanvasRenderingContext2D
+  expect(frame.width).toBeGreaterThan(10)
+  expect(frame.height).toBeGreaterThan(10)
+  expect(frame.width).toBeLessThanOrEqual(canvas.width)
+  expect(frame.height).toBeLessThanOrEqual(canvas.height)
+  // The trimmed frame is the ink's box: it has ink, and the canvas around it has none.
+  const inked = context.getImageData(frame.x, frame.y, Math.ceil(frame.width), Math.ceil(frame.height))
+  expect(count(inked, ink)).toBeGreaterThan(80)
+  expect(frame.x * canvas.height * 4 + (canvas.width - frame.x - frame.width) * canvas.height * 4).toBeLessThan(canvas.width * canvas.height * 4)
+  const trimmed = new Text({ text: 'Trim', style })
+  expect(trimmed.width).toBeGreaterThan(10)
+  trimmed.destroy()
+  CanvasTextGenerator.returnCanvasAndContext(canvasAndContext)
+})
+
+test('FontFace and registerFont take a family alias and quoted families, rejecting bytes that are no font', async () => {
+  if (!native)
+    return
+  const bytes = new Uint8Array([1, 2, 3, 4])
+  const families = getInstalledFontFamilies().length
+
+  // registerFont's optional family alias reaches the Rust registration (CSS quotes stripped too): no font in these bytes throws.
+  expect(() => registerFont(bytes, '"Nsh Alias"')).toThrow(/font/)
+  expect(() => registerFont(bytes, '')).toThrow(TypeError)
+  expect(() => registerFont(bytes, '""')).toThrow(TypeError)
+
+  // A FontFace of bytes takes a quoted family; loading it rejects and leaves the face in "error".
+  const fromBytes = new FontFace('\'Nsh Face Alias\'', bytes)
+  expect(fromBytes.status).toBe('unloaded')
+  await expect(fromBytes.load()).rejects.toThrow(/font/)
+  expect(fromBytes.status).toBe('error')
+  await expect(fromBytes.loaded).rejects.toThrow(/font/)
+
+  // A FontFace of a data: URL decodes the bytes (base64 here) and reaches the same registration.
+  const fromData = new FontFace('"Nsh Data Alias"', 'data:font/ttf;base64,AQIDBA==')
+  await expect(fromData.load()).rejects.toThrow(/font/)
+  expect(fromData.status).toBe('error')
+
+  // A data: URL without a comma is refused before anything is registered.
+  const malformed = new FontFace('Nsh Bad URL', 'data:font/ttf;base64')
+  await expect(malformed.load()).rejects.toThrow(TypeError)
+  expect(malformed.status).toBe('error')
   expect(getInstalledFontFamilies()).toHaveLength(families)
 })

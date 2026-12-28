@@ -17,12 +17,12 @@
 // before drawing when a stop was added since; and the DOM's own forms (the
 // colors and the font as set, `letterSpacing` as a px string).
 //
-// What the Rust canvas has no call for says so by throwing (`drawImage`,
-// `createPattern`: `style.trim` and `FillPattern` text), never by drawing
-// something else.
+// What the Rust canvas has no call for says so by throwing (`createPattern`:
+// `FillPattern` text), never by drawing something else.
 
 import type { NativeCanvas2D } from 'nsh-pixijs/native'
 import type { VirtualCanvas } from './adapter'
+import { NativeImageBitmap } from 'nsh-pixijs/native'
 
 // --- Gradients -------------------------------------------------------------------------------------------------
 
@@ -138,6 +138,8 @@ interface State {
   shadowPending: boolean
   /** In pixels. */
   letterSpacing: number
+  /** `source-over` or `copy`. */
+  composite: string
 }
 
 /** The Canvas 2D defaults (and what a resize resets to). */
@@ -160,6 +162,7 @@ function defaultState(): State {
     shadowOffsetY: 0,
     shadowPending: false,
     letterSpacing: 0,
+    composite: 'source-over',
   }
 }
 
@@ -180,6 +183,7 @@ const TEXT_ALIGNS: ReadonlySet<string> = new Set([
 ])
 const LINE_CAPS: ReadonlySet<string> = new Set(['butt', 'round', 'square'])
 const LINE_JOINS: ReadonlySet<string> = new Set(['miter', 'round', 'bevel'])
+const COMPOSITE_OPS: ReadonlySet<string> = new Set(['source-over', 'copy'])
 
 /** The DOM's `long`: a whole number, and 0 for what is not finite. */
 function whole(value: number): number {
@@ -226,10 +230,8 @@ export class NshCanvasRenderingContext2D {
   readonly canvas: VirtualCanvas
   /** The Rust canvas: its pixels are what a texture upload copies (`WgpuDevice.copyCanvas2dToTexture`). */
   readonly native: NativeCanvas2D
-  /** Kept, not applied: the canvas composites one way. */
+  /** Kept, not applied: the canvas draws with source-over alpha. */
   globalAlpha = 1
-  /** Kept, not applied: the canvas composites one way. */
-  globalCompositeOperation = 'source-over'
   /** Kept, not applied: the canvas draws text and rectangles, never an image. */
   imageSmoothingEnabled = true
 
@@ -252,6 +254,19 @@ export class NshCanvasRenderingContext2D {
     this.native.resize(width, height)
     this.state = defaultState()
     this.stack.length = 0
+  }
+
+  /** `source-over` (the default) or `copy` (the whole destination replaced by each drawing); another value is ignored. */
+  get globalCompositeOperation(): string {
+    return this.state.composite
+  }
+
+  set globalCompositeOperation(op: string) {
+    const value = String(op)
+    if (!COMPOSITE_OPS.has(value))
+      return
+    this.native.setGlobalCompositeOperation(value)
+    this.state.composite = value
   }
 
   // --- Text settings ------------------------------------------------------------------------------------------
@@ -511,6 +526,16 @@ export class NshCanvasRenderingContext2D {
     this.native.translate(x, y)
   }
 
+  /** Rotates the transform by `angle` radians, clockwise. */
+  rotate(angle: number): void {
+    this.native.rotate(angle)
+  }
+
+  /** Multiplies the transform by the matrix `[a c e; b d f]`. */
+  transform(a: number, b: number, c: number, d: number, e: number, f: number): void {
+    this.native.transform(a, b, c, d, e, f)
+  }
+
   /** `setTransform(a, b, c, d, e, f)`, or `setTransform(matrix)` with a `DOMMatrix2DInit` (`a`..`f`, or `m11`.. as the DOM aliases them); none: the identity. */
   setTransform(a?: number | DOMMatrix2DInit, b = 0, c = 0, d = 1, e = 0, f = 0): void {
     if (typeof a === 'object' && a !== null) {
@@ -533,6 +558,49 @@ export class NshCanvasRenderingContext2D {
   fillRect(x: number, y: number, w: number, h: number): void {
     this.sync()
     this.native.fillRect(x, y, w, h)
+  }
+
+  /** Strokes a rectangle with `strokeStyle` and the line settings, casting the shadow. */
+  strokeRect(x: number, y: number, w: number, h: number): void {
+    this.sync()
+    this.native.strokeRect(x, y, w, h)
+  }
+
+  /** Starts a new current path, replacing any before. */
+  beginPath(): void {
+    this.native.beginPath()
+  }
+
+  /** Starts a new subpath at `(x, y)`. */
+  moveTo(x: number, y: number): void {
+    this.native.moveTo(x, y)
+  }
+
+  /** Adds a line from the current point to `(x, y)`. */
+  lineTo(x: number, y: number): void {
+    this.native.lineTo(x, y)
+  }
+
+  /** Adds a closed rectangle to the current path. */
+  rect(x: number, y: number, w: number, h: number): void {
+    this.native.rect(x, y, w, h)
+  }
+
+  /** Closes the current subpath. */
+  closePath(): void {
+    this.native.closePath()
+  }
+
+  /** Fills the current path with `fillStyle`, casting the shadow; the path stays current. */
+  fill(): void {
+    this.sync()
+    this.native.fill()
+  }
+
+  /** Strokes the current path with `strokeStyle` and the line settings, casting the shadow; the path stays current. */
+  stroke(): void {
+    this.sync()
+    this.native.stroke()
   }
 
   /** Fills `text` at `(x, y)` with `fillStyle`, casting the shadow. (`maxWidth` is not supported: a canvas would condense the text to it.) */
@@ -623,15 +691,110 @@ export class NshCanvasRenderingContext2D {
     }
   }
 
-  /** Not on native: the Rust canvas draws no image (so `pixi.js`'s `style.trim`, which copies the text's canvas, is not supported). */
-  drawImage(): void {
-    throw new Error('nsh-pixijs: CanvasRenderingContext2D.drawImage is not available on native (the canvas draws text and rectangles in Rust); a Text with style.trim has no support')
+  /**
+   * Draws a source image into the canvas: `(source, dx, dy)`,
+   * `(source, dx, dy, dw, dh)` or
+   * `(source, sx, sy, sw, sh, dx, dy, dw, dh)`. The source is a
+   * `VirtualCanvas` or an `ImageBitmap` (the wrapper of `bootstrap.ts`, or
+   * the `NativeImageBitmap` itself). The destination is under the current
+   * transform, scaled bilinearly, casting the shadow.
+   */
+  drawImage(source: unknown, ...args: number[]): void {
+    let nativeCanvas: NativeCanvas2D | undefined
+    let bitmap: NativeImageBitmap | undefined
+    let sourceWidth: number
+    let sourceHeight: number
+    if (isVirtualCanvas(source)) {
+      nativeCanvas = source.nativeCanvas2D ?? source.getContext('2d')?.native
+      if (nativeCanvas === undefined) {
+        throw new TypeError('CanvasRenderingContext2D.drawImage: the VirtualCanvas has no 2D context to copy from')
+      }
+      sourceWidth = nativeCanvas.width
+      sourceHeight = nativeCanvas.height
+    }
+    else {
+      bitmap = bitmapOf(source)
+      if (bitmap === undefined) {
+        throw new TypeError(`CanvasRenderingContext2D.drawImage: the source is a VirtualCanvas, an ImageBitmap or a NativeImageBitmap, not ${describeSource(source)}`)
+      }
+      sourceWidth = bitmap.width
+      sourceHeight = bitmap.height
+    }
+    if (args.length !== 2 && args.length !== 4 && args.length !== 8) {
+      throw new TypeError(`CanvasRenderingContext2D.drawImage: 3, 5 or 9 arguments in all (the source and 2, 4 or 8 numbers), not ${args.length + 1}`)
+    }
+    let sx: number
+    let sy: number
+    let sw: number
+    let sh: number
+    let dx: number
+    let dy: number
+    let dw: number
+    let dh: number
+    if (args.length === 8) {
+      [sx, sy, sw, sh, dx, dy, dw, dh] = args as [number, number, number, number, number, number, number, number]
+    }
+    else if (args.length === 4) {
+      [sx, sy, sw, sh, dx, dy, dw, dh] = [
+        0,
+        0,
+        sourceWidth,
+        sourceHeight,
+        ...args,
+      ]
+    }
+    else {
+      sx = 0
+      sy = 0
+      sw = sourceWidth
+      sh = sourceHeight
+      dx = args[0]!
+      dy = args[1]!
+      dw = sourceWidth
+      dh = sourceHeight
+    }
+    this.sync()
+    if (nativeCanvas === this.native)
+      this.native.drawSelf(sx, sy, sw, sh, dx, dy, dw, dh)
+    else if (nativeCanvas !== undefined)
+      this.native.drawCanvas2d(nativeCanvas, sx, sy, sw, sh, dx, dy, dw, dh)
+    else
+      this.native.drawImageBitmap(bitmap!, sx, sy, sw, sh, dx, dy, dw, dh)
   }
 
   /** Not on native: there is no pattern to fill with (so a `FillPattern` text fill is not supported). */
   createPattern(): null {
     throw new Error('nsh-pixijs: CanvasRenderingContext2D.createPattern is not available on native (the canvas fills with colors and gradients); a Text filled with a FillPattern has no support')
   }
+}
+
+/** Whether `source` is a `VirtualCanvas` (`adapter.ts`): an event target with a 2D context and a Rust canvas behind it (checked structurally to avoid a cycle with `adapter.ts`). */
+function isVirtualCanvas(source: unknown): source is VirtualCanvas {
+  return typeof source === 'object' && source !== null && 'getContext' in source && 'nativeCanvas2D' in source
+}
+
+/** The `NativeImageBitmap` behind an `ImageBitmap` (its `native`) or a `NativeImageBitmap` itself; `undefined` for anything else. */
+function bitmapOf(source: unknown): NativeImageBitmap | undefined {
+  if (source instanceof NativeImageBitmap)
+    return source
+  if (typeof source === 'object' && source !== null) {
+    const native = (source as { native?: unknown }).native
+    if (native instanceof NativeImageBitmap)
+      return native
+  }
+  return undefined
+}
+
+/** What a source `drawImage` was given, for its `TypeError`. */
+function describeSource(source: unknown): string {
+  if (source === null)
+    return 'null'
+  if (typeof source !== 'object')
+    return typeof source
+  const name = (source as { constructor?: { name?: string } }).constructor?.name
+  return name && name !== 'Object'
+    ? name
+    : 'an object that is neither'
 }
 
 /** The DOM's `DOMMatrix2DInit`, as `setTransform` takes it: the components, or their `m` aliases. */

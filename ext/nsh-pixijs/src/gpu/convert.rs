@@ -461,7 +461,7 @@ pub enum Extent {
         width: u32,
         #[serde(default = "one")]
         height: u32,
-        #[serde(default = "one")]
+        #[serde(default = "one", rename = "depthOrArrayLayers")]
         depth_or_array_layers: u32,
     },
 }
@@ -1409,6 +1409,14 @@ mod tests {
                 width: 8,
                 height: 4,
                 depth_or_array_layers: 1
+            }
+        );
+        assert_eq!(
+            extent(r#"{"width":8,"height":4,"depthOrArrayLayers":6}"#).expect("layers"),
+            wgpu::Extent3d {
+                width: 8,
+                height: 4,
+                depth_or_array_layers: 6
             }
         );
         let four = parse::<Extent>("extent", "[1,2,3,4]").expect("four numbers parse");

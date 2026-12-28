@@ -559,3 +559,70 @@ test('a destroyed device is not handed out again: a renderer that hears the devi
   expect(other.gpu.device).toBe(device)
   other.destroy()
 })
+
+test('Text with style.trim and a radial FillGradient renders on the GPU, as does a radially filled Graphics', async () => {
+  const { app, renderAndReadback } = await headless()
+  const textGradient = new FillGradient({
+    type: 'radial',
+    center: { x: 0.5, y: 0.5 },
+    innerRadius: 0,
+    outerRadius: 0.5,
+    colorStops: [
+      { offset: 0, color: 0xFFFF00 },
+      { offset: 1, color: 0xFF0000 },
+    ],
+    textureSpace: 'local',
+  })
+  const text = new Text({
+    text: 'Trim',
+    style: {
+      fontFamily: 'Arial',
+      fontSize: 40,
+      fontWeight: 'bold',
+      fill: textGradient,
+      trim: true,
+    },
+  })
+  text.position.set(16, 12)
+  const shapeGradient = new FillGradient({
+    type: 'radial',
+    center: { x: 0.5, y: 0.5 },
+    innerRadius: 0,
+    outerRadius: 0.5,
+    colorStops: [
+      { offset: 0, color: 0x00FF00 },
+      { offset: 1, color: 0x0000FF },
+    ],
+    textureSpace: 'local',
+  })
+  const circle = new Graphics().circle(96, 96, 28).fill(shapeGradient)
+  app.stage.addChild(text, circle)
+  const px = renderAndReadback()
+
+  // The trimmed text's ink is inside its box, with the radial gradient from yellow to red on it.
+  let textInk = 0
+  let warm = 0
+  for (let y = 10; y < 76; y++) {
+    for (let x = 14; x < 114; x++) {
+      const p = pixel(px, SIZE, x, y)
+      if (isInk(p)) {
+        textInk++
+        if (p.r > 180 && p.g > 10 && p.b < 120)
+          warm++
+      }
+    }
+  }
+  expect(textInk).toBeGreaterThan(100)
+  expect(warm).toBeGreaterThan(60)
+  // Nothing of the text leaks to the right of its box, or above it.
+  expect(pixel(px, SIZE, 4, 4)).toEqual(BG)
+  expect(pixel(px, SIZE, 126, 4)).toEqual(BG)
+
+  // The Graphics circle: green at the center, blue toward its edge, the background outside.
+  const center = pixel(px, SIZE, 96, 96)
+  expect(center.g).toBeGreaterThan(150)
+  expect(center.b).toBeLessThan(100)
+  const edge = pixel(px, SIZE, 96 + 22, 96)
+  expect(edge.b).toBeGreaterThan(120)
+  expect(pixel(px, SIZE, 124, 124)).toEqual(BG)
+})

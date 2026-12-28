@@ -1214,6 +1214,162 @@ fn destroying_a_texture_removes_the_views_made_from_it() {
 }
 
 #[test]
+fn layer_and_cube_textures_keep_every_layer_and_view() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("a scope");
+
+    // The descriptor `serialize.ts` sends for a 2D-array or cube texture:
+    // `size` as an object with `depthOrArrayLayers`, not a 3-number list.
+    let texture = device
+        .create_texture(
+            json!({
+                "size": { "width": 4, "height": 4, "depthOrArrayLayers": 6 },
+                "format": "rgba8unorm",
+                "usage": 0x16,
+                "label": "six layers",
+            })
+            .to_string(),
+        )
+        .expect("a six-layer texture");
+    assert_eq!(
+        device
+            .textures
+            .get(texture)
+            .expect("known")
+            .size
+            .depth_or_array_layers,
+        6
+    );
+
+    // A single layer viewed as 2D (PixiJS's render target for `layer: 1`),
+    // and all six as a cube: both valid views.
+    let layer = device
+        .create_texture_view(
+            texture,
+            Some(
+                json!({ "dimension": "2d", "baseArrayLayer": 1, "arrayLayerCount": 1 }).to_string(),
+            ),
+        )
+        .expect("a layer view");
+    let cube = device
+        .create_texture_view(texture, Some(json!({ "dimension": "cube" }).to_string()))
+        .expect("a cube view");
+    assert_eq!(
+        device
+            .views
+            .get(layer)
+            .expect("known")
+            .raw
+            .texture()
+            .depth_or_array_layers(),
+        6
+    );
+
+    // Uploading a cube face at z = 1 (as CubeTexture does) lands in layer 1.
+    for layer_index in 0..6 {
+        device
+            .write_texture(
+                json!({ "texture": texture, "origin": [0, 0, layer_index] }).to_string(),
+                vec![layer_index as u8; 4 * 4 * 4],
+                "{}".to_owned(),
+                json!({ "width": 4, "height": 4, "depthOrArrayLayers": 1 }).to_string(),
+            )
+            .unwrap_or_else(|error| panic!("face {layer_index}: {error}"));
+    }
+
+    // Opening a render pass on layer 1, as `render-to-array-layer` does.
+    let command = device
+        .finish_command_encoder(
+            json!([{
+                "op": "beginRenderPass",
+                "label": "layer 1",
+                "colorAttachments": [{
+                    "viewId": layer,
+                    "loadOp": "clear",
+                    "storeOp": "store",
+                    "clearValue": [1.0, 0.0, 0.0, 1.0],
+                }],
+                "ops": [],
+            }])
+            .to_string(),
+        )
+        .expect("encoded");
+    device.submit(vec![command], false).expect("submitted");
+    assert_eq!(
+        device.pop_error_scope().expect("the scope"),
+        None,
+        "no validation error for multi-layer textures, cube views or layered passes"
+    );
+    assert!(device.views.get(cube).is_ok());
+}
+
+#[test]
+fn a_depth_only_view_of_depth_stencil_uses_the_depth_aspect_format() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("a scope");
+    let depth = device
+        .create_texture(
+            json!({
+                "size": [8, 8],
+                "format": "depth24plus-stencil8",
+                "usage": 0x16,
+                "label": "depth",
+            })
+            .to_string(),
+        )
+        .expect("a depth-stencil texture");
+    // PixiJS's GpuDepthCopy samples the source with `aspect: "depth-only"`
+    // and no explicit format: WebGPU resolves that to `depth24plus`.
+    let depth_only = device
+        .create_texture_view(depth, Some(json!({"aspect": "depth-only"}).to_string()))
+        .expect("a depth-only view");
+    assert_eq!(
+        device.views.get(depth_only).expect("known").format,
+        wgpu::TextureFormat::Depth24Plus
+    );
+    let all = device
+        .create_texture_view(depth, None)
+        .expect("a full view");
+    assert_eq!(
+        device.views.get(all).expect("known").format,
+        wgpu::TextureFormat::Depth24PlusStencil8
+    );
+
+    let layout = device
+        .create_bind_group_layout(
+            json!({
+                "entries": [{
+                    "binding": 0,
+                    "visibility": 2,
+                    "texture": { "sampleType": "depth", "viewDimension": "2d" },
+                }],
+            })
+            .to_string(),
+        )
+        .expect("a depth texture layout");
+    device
+        .create_bind_group(
+            json!({
+                "layout": layout,
+                "entries": [{ "binding": 0, "resource": { "textureView": depth_only } }],
+            })
+            .to_string(),
+        )
+        .expect("the depth-only view binds as a depth texture");
+    assert_eq!(
+        device.pop_error_scope().expect("the scope"),
+        None,
+        "no validation error for the aspect-resolved view format"
+    );
+}
+
+#[test]
 fn a_render_bundle_from_the_ts_descriptor_draws_into_the_surface() {
     let gpu = Gpu::new();
     let (surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);

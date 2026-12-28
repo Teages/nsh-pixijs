@@ -191,17 +191,16 @@ function baseUrl(): string {
 
 /**
  * The `DOMAdapter` on native, set by `ensurePixiRuntime`: canvases of
- * `VirtualCanvas`, whose 2D context is the Rust canvas (`canvas2d.ts`), no
- * `Image` element (images decode with `createImageBitmap`), no WebGL
+ * `VirtualCanvas`, whose 2D context is the Rust canvas (`canvas2d.ts`), an
+ * `Image` element over the Rust decoder (`bootstrap.ts`), no WebGL
  * context (there is none), the installed `navigator`, the app's directory
  * as the base URL, the font set of `fonts.ts` (fonts register from their
  * bytes), NSH's `fetch`, and `xml.ts` for `parseXML`.
  */
 export const nshPixiAdapter: Adapter = {
   createCanvas: (width = 1, height = 1) => new VirtualCanvas({ width, height }) as unknown as ICanvas,
-  createImage: () => {
-    throw new Error('nsh-pixijs: DOMAdapter.createImage() (an HTMLImageElement) is not available on native; decode images with createImageBitmap(blob) or Texture.from(bitmap)')
-  },
+  // An image element over the Rust decoder (the global `Image` of `bootstrap.ts`): `src` fetches and decodes it, `decode()` awaits it.
+  createImage: () => new Image() as unknown as ReturnType<Adapter['createImage']>,
   getCanvasRenderingContext2D: () => NshCanvasRenderingContext2D as unknown as ReturnType<Adapter['getCanvasRenderingContext2D']>,
   getWebGLRenderingContext: () => null as unknown as ReturnType<Adapter['getWebGLRenderingContext']>,
   getNavigator: () => navigator as unknown as { userAgent: string, gpu: GPU | null },

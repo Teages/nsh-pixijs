@@ -9,7 +9,7 @@ import { missingGlobals, runPixiProbe } from './pixi-probe'
 import { PixiSurfaceView } from './PixiView'
 
 export { nshPixiAdapter, VirtualCanvas } from './adapter'
-export { createImageBitmap, ensurePixiRuntime, ImageBitmap, ImageData } from './bootstrap'
+export { createImageBitmap, ensurePixiRuntime, Image, ImageBitmap, ImageData } from './bootstrap'
 export type { ImageBitmapSource } from './bootstrap'
 export { NshCanvasGradient, NshCanvasRenderingContext2D } from './canvas2d'
 export type { NshCanvasGradientJson, NshCanvasGradientStop, NshImageData, NshTextMetrics } from './canvas2d'
