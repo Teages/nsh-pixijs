@@ -326,6 +326,9 @@ struct SelectedFace {
     id: cosmic_text::fontdb::ID,
     family: String,
     weight: u16,
+    /// The requested weight is at least 600 but the matched face is lighter:
+    /// a browser synthesizes bold by thickening the glyph outlines.
+    fake_bold: bool,
 }
 
 /// A candidate face for CSS font matching.
@@ -594,6 +597,7 @@ fn select_face(font_system: &mut FontSystem, font: &FontSpec) -> Option<Selected
         id: best.id,
         family: best.family,
         weight,
+        fake_bold: font.weight >= 600 && weight < 600,
     })
 }
 
@@ -1294,6 +1298,27 @@ struct Shaped {
     ascent: f32,
     /// How far it sinks under it.
     descent: f32,
+    /// The stroke width synthetic bold adds around every glyph outline, in
+    /// pixels; zero when the matched face already has the requested weight.
+    fake_bold_width: f32,
+}
+
+/// The stroke width Skia adds to a glyph for synthetic bold
+/// (`SkStdFakeBoldInterp` in `SkScalerContext`): linearly from `size / 24`
+/// at 9px to `size / 32` at 36px and beyond.
+fn fake_bold_width(size: f32) -> f32 {
+    if !size.is_finite() || size <= 0.0 {
+        return 0.0;
+    }
+    let factor = if size <= 9.0 {
+        1.0 / 24.0
+    } else if size >= 36.0 {
+        1.0 / 32.0
+    } else {
+        let t = (size - 9.0) / 27.0;
+        (1.0 / 24.0) + ((1.0 / 32.0) - (1.0 / 24.0)) * t
+    };
+    size * factor
 }
 
 /// The text a canvas draws: its ASCII whitespace (a tab, a newline) as
@@ -1440,10 +1465,16 @@ fn shape_text(
         )
     };
     let (ascent, descent) = font_box(font_system, face_id, weight, font);
+    let fake_bold = selected.as_ref().is_some_and(|face| face.fake_bold);
     Shaped {
         line,
         ascent,
         descent,
+        fake_bold_width: if fake_bold {
+            fake_bold_width(font.size)
+        } else {
+            0.0
+        },
     }
 }
 
@@ -1560,6 +1591,9 @@ struct TextRun {
     /// The ink bounds measured for `measureText`: the glyphs' font bounding
     /// boxes (as browsers measure text) plus image glyphs, user space.
     ink: Option<Rect>,
+    /// The synthetic-bold stroke width in pixels, zero when the run is not
+    /// fake-bold.
+    fake_bold_width: f32,
 }
 
 impl TextRun {
@@ -1574,6 +1608,7 @@ impl TextRun {
             images: Vec::new(),
             bounds: Some(rect),
             ink: Some(rect),
+            fake_bold_width: 0.0,
         }
     }
 
@@ -1584,6 +1619,7 @@ impl TextRun {
             ink: Some(path.bounds()),
             path: Some(path),
             images: Vec::new(),
+            fake_bold_width: 0.0,
         }
     }
 }
@@ -1650,6 +1686,7 @@ fn glyph_em_bounds(
 /// no outline (color emoji, bitmap strikes) as images scaled for the
 /// device, a mask colored through `paint`. When `want_ink`, the font-unit
 /// ink bounds of the glyphs are collected too, for measuring.
+#[allow(clippy::too_many_arguments)]
 fn build_text_run(
     font_system: &mut FontSystem,
     scale: &mut ScaleContext,
@@ -1658,6 +1695,7 @@ fn build_text_run(
     transform: Transform,
     paint: &PaintStyle,
     want_ink: bool,
+    fake_bold_width: f32,
 ) -> TextRun {
     let device = DeviceScale::of(transform);
     let bitmap_scale = device.for_bitmaps(transform);
@@ -1756,11 +1794,26 @@ fn build_text_run(
     }
     let path = builder.finish();
     include(&mut bounds, path.as_ref().map(Path::bounds));
+    if fake_bold_width > 0.0 {
+        let half = fake_bold_width / 2.0;
+        let grow = |rect: Rect| {
+            Rect::from_ltrb(
+                rect.left() - half,
+                rect.top() - half,
+                rect.right() + half,
+                rect.bottom() + half,
+            )
+            .unwrap_or(rect)
+        };
+        bounds = bounds.map(grow);
+        ink = ink.map(grow);
+    }
     TextRun {
         path,
         images,
         bounds,
         ink,
+        fake_bold_width,
     }
 }
 
@@ -1942,9 +1995,18 @@ fn paint_run(
     if let Some(path) = &run.path
         && !paint.is_invisible()
     {
+        let bold = run.fake_bold_width.max(0.0);
         match stroke {
+            None if bold > 0.0 => paint_fake_bold(pixmap, path, transform, paint, bold),
             None => pixmap.fill_path(path, &paint.paint(), FillRule::Winding, transform, None),
-            Some(stroke) => pixmap.stroke_path(path, &paint.paint(), stroke, transform, None),
+            Some(stroke) => {
+                let adjusted = (bold > 0.0).then(|| Stroke {
+                    width: stroke.width + bold,
+                    ..stroke.clone()
+                });
+                let stroke = adjusted.as_ref().unwrap_or(stroke);
+                pixmap.stroke_path(path, &paint.paint(), stroke, transform, None);
+            }
         }
     }
     if stroke.is_some() {
@@ -1985,6 +2047,51 @@ fn paint_run(
             );
         }
     }
+}
+
+/// Fills `path` with synthetic bold: the outline filled and stroked with
+/// Skia's fake-bold width, round joins and caps. An opaque solid paint can
+/// draw both directly (the overlap is the same color); any other paint
+/// composites the union of the two exactly once, through a coverage mask.
+fn paint_fake_bold(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    transform: Transform,
+    paint: &PaintStyle,
+    width: f32,
+) {
+    let bold = Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    if matches!(paint, PaintStyle::Solid([_, _, _, 255])) {
+        let paint = paint.paint();
+        pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
+        pixmap.stroke_path(path, &paint, &bold, transform, None);
+        return;
+    }
+    let Some(size) = IntSize::from_wh(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    let Some(mut coverage) = Pixmap::new(size.width(), size.height()) else {
+        return;
+    };
+    let white = PaintStyle::Solid([255, 255, 255, 255]).paint();
+    coverage.fill_path(path, &white, FillRule::Winding, transform, None);
+    coverage.stroke_path(path, &white, &bold, transform, None);
+    let alpha: Vec<u8> = coverage.pixels().iter().map(|px| px.alpha()).collect();
+    let Some(mask) = Mask::from_vec(alpha, size) else {
+        return;
+    };
+    let Some(rect) = Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)
+    else {
+        return;
+    };
+    let mut paint = paint.paint();
+    paint.shader.transform(transform);
+    pixmap.fill_rect(rect, &paint, Transform::identity(), Some(&mask));
 }
 
 // --- The shadow ------------------------------------------------------------------------------
@@ -3075,6 +3182,7 @@ impl NativeCanvas2D {
             Transform::identity(),
             &state.fill,
             true,
+            shaped.fake_bold_width,
         );
         let baseline = state.text_baseline.offset(shaped.ascent, shaped.descent);
         // The ink sits where it does from the alphabetic baseline; the baseline
@@ -3137,6 +3245,7 @@ impl NativeCanvas2D {
             state.transform,
             &paint,
             false,
+            shaped.fake_bold_width,
         );
         if run.is_empty() {
             return;
@@ -5123,8 +5232,82 @@ mod tests {
         let (clamped400, ink_clamped400) = measure_and_ink("Nsh Auto Clamped Test", 400);
         let (clamped900, ink_clamped900) = measure_and_ink("Nsh Auto Clamped Test", 900);
         assert!(
-            near(clamped400, clamped900, 0.01) && ink_clamped400 == ink_clamped900,
-            "explicit (400, 400) still clamps 900 to 400: {clamped400} vs {clamped900}, ink {ink_clamped400} vs {ink_clamped900}"
+            near(clamped400, clamped900, 0.01),
+            "explicit (400, 400) still clamps advances to 400: {clamped400} vs {clamped900}"
+        );
+        assert!(
+            ink_clamped900 > ink_clamped400,
+            "clamped 900 gets synthetic bold: ink {ink_clamped400} vs {ink_clamped900}"
+        );
+    }
+
+    /// A system sfnt face whose own weight matches `keep`.
+    fn system_sfnt_with_weight(keep: impl Fn(u16) -> bool) -> Option<(Vec<u8>, String)> {
+        let font_system = font_system();
+        font_system.db().faces().find_map(|face| {
+            if !keep(face.weight.0) {
+                return None;
+            }
+            let bytes = match &face.source {
+                cosmic_text::fontdb::Source::Binary(data) => data.as_ref().as_ref().to_vec(),
+                cosmic_text::fontdb::Source::File(path) => std::fs::read(path).ok()?,
+                cosmic_text::fontdb::Source::SharedFile(_, data) => data.as_ref().as_ref().to_vec(),
+            };
+            let sfnt = matches!(
+                bytes.get(..4),
+                Some([0, 1, 0, 0] | [b'O', b'T', b'T', b'O'])
+            );
+            let family = face
+                .families
+                .first()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_else(|| "sans-serif".to_owned());
+            sfnt.then_some((bytes, family))
+        })
+    }
+
+    /// Synthetic bold: a single-weight face asked for `bold` thickens its
+    /// glyphs without changing advances, while a face that already has a
+    /// bold weight is left alone.
+    #[test]
+    fn fake_bold_thickens_single_weight_faces_only() {
+        let (bytes, _) =
+            system_sfnt_with_weight(|weight| weight < 600).expect("a system regular weight font");
+        NativeCanvas2D::register_font_face(
+            "Nsh Fake Bold Single Weight Test".to_owned(),
+            bytes,
+            400,
+            400,
+        )
+        .expect("single-weight face loads");
+        let render = |family: &str, weight: u16| {
+            let font = format!("{weight} 32px \"{family}\"");
+            let mut c = canvas(320, 64, &font);
+            c.set_fill_color("white".to_owned());
+            c.fill_text("Bold".to_owned(), 2.0, 48.0);
+            let m = measured(&c, "Bold");
+            (metric(&m, "width"), count(&c.rgba(), |alpha| alpha > 128))
+        };
+        let (regular_width, regular_ink) = render("Nsh Fake Bold Single Weight Test", 400);
+        let (bold_width, bold_ink) = render("Nsh Fake Bold Single Weight Test", 700);
+        assert!(
+            near(regular_width, bold_width, 0.01),
+            "synthetic bold keeps advances: {regular_width} vs {bold_width}"
+        );
+        assert!(
+            bold_ink > regular_ink,
+            "synthetic bold adds ink: {regular_ink} vs {bold_ink}"
+        );
+
+        let (bold_bytes, _) =
+            system_sfnt_with_weight(|weight| weight >= 600).expect("a system bold font");
+        NativeCanvas2D::register_font_face("Nsh Real Bold Test".to_owned(), bold_bytes, 700, 700)
+            .expect("bold face loads");
+        let (w700, ink700) = render("Nsh Real Bold Test", 700);
+        let (w900, ink900) = render("Nsh Real Bold Test", 900);
+        assert!(
+            near(w700, w900, 0.01) && ink700 == ink900,
+            "a real bold face is not thickened again: {w700}/{ink700} vs {w900}/{ink900}"
         );
     }
 
