@@ -78,7 +78,8 @@ export class FontFace {
     }
     this.statusValue = 'loading'
     try {
-      NativeCanvas2D.registerFontAs(unquotedFamily(this.family), await fontBytes(this.source))
+      const [weightMin, weightMax] = fontWeightRange(this.descriptors.weight)
+      NativeCanvas2D.registerFontFace(unquotedFamily(this.family), await fontBytes(this.source), weightMin, weightMax)
     }
     catch (error) {
       this.statusValue = 'error'
@@ -89,6 +90,39 @@ export class FontFace {
     this.resolve(this)
     return this
   }
+}
+
+/** A `FontFace` weight descriptor as the CSS weight range it declares: `normal` (400), `bold` (700), a number, or two numbers. Anything else is `normal`. */
+function fontWeightRange(weight: string | number | undefined): [number, number] {
+  const clamp = (value: number): number => Math.min(1000, Math.max(1, Math.round(value)))
+  if (weight === undefined)
+    return [400, 400]
+  if (typeof weight === 'number') {
+    return Number.isFinite(weight)
+      ? [
+          clamp(weight),
+          clamp(weight),
+        ]
+      : [400, 400]
+  }
+  const text = weight.trim().toLowerCase()
+  if (text === 'normal')
+    return [400, 400]
+  if (text === 'bold')
+    return [700, 700]
+  const parts = text.split(/\s+/)
+  if (parts.length === 1 && parts[0] !== undefined && /^\d+$/.test(parts[0])) {
+    const value = clamp(Number(parts[0]))
+    return [value, value]
+  }
+  if (parts.length === 2 && parts[0] !== undefined && parts[1] !== undefined && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
+    const a = clamp(Number(parts[0]))
+    const b = clamp(Number(parts[1]))
+    return a <= b
+      ? [a, b]
+      : [b, a]
+  }
+  return [400, 400]
 }
 
 /** A `FontFace`'s family without the CSS quotes a quoted family may carry (`"'Outfit'"`, `'"Outfit"'`), trimmed. */

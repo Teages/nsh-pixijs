@@ -22,13 +22,14 @@
 import type { NativeImageBitmap } from 'nsh-pixijs/native'
 /// <reference path="./globals.d.ts" />
 /// <reference path="./gpu/webgpu.d.ts" />
-import { DOMAdapter } from 'pixi.js'
+import { CanvasTextMetrics, DOMAdapter } from 'pixi.js'
 import { nshPixiAdapter, VirtualCanvas } from './adapter'
 import { NshCanvasRenderingContext2D } from './canvas2d'
 import { hasBrowserDom } from './env'
 import { FontFace, FontFaceSet } from './fonts'
 import { nshGpuBackend } from './gpu/backend'
 import { WEBGPU_CONSTANTS } from './gpu/constants'
+import { Segmenter } from './segmenter'
 import { createXmlDivElement, parseXML } from './xml'
 
 // --- Events ------------------------------------------------------------------------------------------------
@@ -543,6 +544,33 @@ export async function ensurePixiRuntime(options: { gpu?: GPU } = {}): Promise<vo
 async function install(): Promise<void> {
   if (hasBrowserDom())
     return
+  // `Intl.Segmenter` is ES2022 and absent in QuickJS: install the grapheme
+  // cluster segmenter PixiJS's CanvasTextMetrics uses for wrapping and
+  // bitmap fonts, and refresh the segmenter PixiJS captured at import.
+  const intl = (globalThis as { Intl?: { Segmenter?: unknown } & Record<string, unknown> }).Intl
+  let installedSegmenter = false
+  if (intl === undefined) {
+    defineGlobal('Intl', { Segmenter })
+    installedSegmenter = true
+  }
+  else if (typeof intl.Segmenter !== 'function') {
+    Object.defineProperty(intl, 'Segmenter', {
+      value: Segmenter,
+      configurable: true,
+      writable: true,
+      enumerable: false,
+    })
+    installedSegmenter = true
+  }
+  if (installedSegmenter) {
+    const segmenter = new Segmenter(undefined, { granularity: 'grapheme' })
+    CanvasTextMetrics.graphemeSegmenter = (text: string) => {
+      const segments: string[] = []
+      for (const item of segmenter.segment(text))
+        segments.push(item.segment)
+      return segments
+    }
+  }
   await import('pixi.js/unsafe-eval')
   for (const [name, value] of Object.entries(WEBGPU_CONSTANTS))
     defineGlobal(name, value)

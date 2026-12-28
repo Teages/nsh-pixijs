@@ -19,7 +19,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             mesa-vulkan-drivers \
             fonts-dejavu-core \
-            fonts-noto-cjk
+            fonts-noto-cjk \
+            fonts-noto-color-emoji
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -103,7 +104,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             mesa-vulkan-drivers \
             fonts-dejavu-core \
-            fonts-noto-cjk
+            fonts-noto-cjk \
+            fonts-noto-color-emoji
       - name: Install nsh
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh

@@ -986,3 +986,69 @@ test('FontFace and registerFont take a family alias and quoted families, rejecti
   expect(malformed.status).toBe('error')
   expect(getInstalledFontFamilies()).toHaveLength(families)
 })
+
+test('Intl.Segmenter segments grapheme clusters and PixiJS uses it', () => {
+  if (!native)
+    return
+  const Segmenter = (Intl as unknown as {
+    Segmenter: new (locales?: string | string[], options?: { granularity?: string }) => {
+      segment: (input: string) => Iterable<{ segment: string, index: number, input: string }> & { containing: (index: number) => { segment: string } | undefined }
+      resolvedOptions: () => { locale: string, granularity: string }
+    }
+  }).Segmenter
+  expect(typeof Segmenter).toBe('function')
+  const segmenter = new Segmenter(undefined, { granularity: 'grapheme' })
+  const split = (text: string) => [
+    ...segmenter.segment(text),
+  ].map(part => part.segment)
+  expect(split('🔥')).toEqual(['🔥'])
+  expect(split('🫱🏿‍🫲🏻')).toEqual(['🫱🏿‍🫲🏻'])
+  expect(split('👨🏾‍⚕️')).toEqual(['👨🏾‍⚕️'])
+  expect(split('🇹🇼')).toEqual(['🇹🇼'])
+  expect(split('e\u0301')).toEqual(['e\u0301'])
+  expect(split('a\r\nb')).toEqual(['a', '\r\n', 'b'])
+  expect(split('abc')).toEqual(['a', 'b', 'c'])
+  expect(split('你好')).toEqual(['你', '好'])
+  const segments = segmenter.segment('a🤝🏿b')
+  expect([...segments].map(part => part.index)).toEqual([0, 1, 5])
+  expect(segments.containing(3)?.segment).toBe('🤝🏿')
+  expect(segmenter.resolvedOptions()).toEqual({ locale: 'en-US', granularity: 'grapheme' })
+  expect(CanvasTextMetrics.graphemeSegmenter('👨🏾‍⚕️🇹🇼')).toEqual(['👨🏾‍⚕️', '🇹🇼'])
+})
+
+test('font-variant small-caps is parsed, measured and drawn as smaller capitals', () => {
+  if (!native)
+    return
+  const plain = canvasOf(200, 64)
+  plain.context.font = '36px Arial'
+  const upperH = plain.context.measureText('H').width
+  const lowerH = plain.context.measureText('h').width
+  plain.context.font = 'small-caps 36px Arial'
+  expect(plain.context.font).toContain('small-caps')
+  const capsH = plain.context.measureText('h').width
+  expect(capsH).toBeGreaterThan(0)
+  expect(capsH).toBeGreaterThan(upperH * 0.65)
+  expect(capsH).toBeLessThan(upperH * 0.75)
+  expect(capsH).toBeLessThan(lowerH)
+  expect(plain.context.measureText('H').width).toBeCloseTo(upperH, 5)
+  expect(plain.context.measureText('hello').width).toBeLessThan(plain.context.measureText('HELLO').width)
+
+  const normalStyle = new TextStyle({ fontFamily: 'Arial', fontSize: 36 })
+  const capsStyle = new TextStyle({ fontFamily: 'Arial', fontSize: 36, fontVariant: 'small-caps' })
+  expect(CanvasTextMetrics.measureText('hello', capsStyle).width)
+    .not
+    .toBe(CanvasTextMetrics.measureText('hello', normalStyle).width)
+
+  const drawnNormal = canvasOf(160, 64)
+  drawnNormal.context.font = '40px Arial'
+  drawnNormal.context.fillStyle = '#ffffff'
+  drawnNormal.context.fillText('hello', 4, 46)
+  const drawnCaps = canvasOf(160, 64)
+  drawnCaps.context.font = 'small-caps 40px Arial'
+  drawnCaps.context.fillStyle = '#ffffff'
+  drawnCaps.context.fillText('hello', 4, 46)
+  const normalInk = count(drawnNormal.context.getImageData(0, 0, 160, 64), ink)
+  const capsInk = count(drawnCaps.context.getImageData(0, 0, 160, 64), ink)
+  expect(capsInk).toBeGreaterThan(0)
+  expect(capsInk).not.toBe(normalInk)
+})
