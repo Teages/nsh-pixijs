@@ -211,6 +211,8 @@ struct ColorAttachment {
     resolve_target_id: Option<u32>,
     load_op: Option<String>,
     store_op: Option<String>,
+    /// Which depth slice of a 3D view the pass renders into (`None`: a 1D/2D view).
+    depth_slice: Option<u32>,
     #[serde(default = "transparent_black")]
     clear_value: convert::Color,
 }
@@ -571,6 +573,7 @@ impl<'a> PassCommands<'a> for wgpu::RenderBundleEncoder<'a> {
 struct ResolvedColorAttachment {
     view: Arc<wgpu::TextureView>,
     resolve_target: Option<Arc<wgpu::TextureView>>,
+    depth_slice: Option<u32>,
     ops: wgpu::Operations<wgpu::Color>,
 }
 
@@ -796,6 +799,7 @@ fn record_render_pass(
         color_attachments.push(Some(ResolvedColorAttachment {
             view,
             resolve_target,
+            depth_slice: attachment.depth_slice,
             ops: wgpu::Operations {
                 load: convert::load_op_wgpu(load, clear),
                 store,
@@ -809,13 +813,10 @@ fn record_render_pass(
             let view_res = device.view(attachment.view_id)?;
             let format = view_res.format;
             let view = Arc::clone(&view_res.raw);
-            let depth_ops = if !format.has_depth_aspect() {
+            // wgpu spells a read-only attachment as `None` operations (the
+            // channel is sampled in the pass, never written).
+            let depth_ops = if !format.has_depth_aspect() || attachment.depth_read_only {
                 None
-            } else if attachment.depth_read_only {
-                Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                })
             } else {
                 let load = attachment
                     .depth_load_op
@@ -833,13 +834,8 @@ fn record_render_pass(
                     store: convert::store_op(store)?,
                 })
             };
-            let stencil_ops = if !format.has_stencil_aspect() {
+            let stencil_ops = if !format.has_stencil_aspect() || attachment.stencil_read_only {
                 None
-            } else if attachment.stencil_read_only {
-                Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                })
             } else {
                 let load = attachment
                     .stencil_load_op
@@ -872,7 +868,7 @@ fn record_render_pass(
                 .as_ref()
                 .map(|attachment| wgpu::RenderPassColorAttachment {
                     view: attachment.view.as_ref(),
-                    depth_slice: None,
+                    depth_slice: attachment.depth_slice,
                     resolve_target: attachment.resolve_target.as_ref().map(Arc::as_ref),
                     ops: attachment.ops,
                 })
@@ -965,7 +961,7 @@ fn copy_texture_info<'a>(
         .clone()
         .to_wgpu()
         .map_err(|e| format!("{what}: {e}"))?;
-    let mip = texture.mip_size(copy.mip_level);
+    let mip = texture.mip_physical_size(copy.mip_level);
     let inside = origin
         .x
         .checked_add(size.width)

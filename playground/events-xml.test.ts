@@ -612,3 +612,55 @@ test('parseXML rejects empty, malformed and non-string input with clear errors',
   expect(() => parseXML('<a/><!-- never closed')).toThrow(/comment is not closed/)
   expect(() => parseXML('</a>')).toThrow(SyntaxError)
 })
+
+test('a DIV made by document.createElement parses SVG fragments and queries them, and DOMParser answers a document', () => {
+  interface ElementLike {
+    readonly nodeName: string
+    readonly tagName: string
+    readonly id: string
+    readonly children: readonly ElementLike[]
+    readonly firstElementChild: ElementLike | null
+    getAttribute: (name: string) => string | null
+    querySelector: (selector: string) => ElementLike | null
+    querySelectorAll: (selector: string) => readonly ElementLike[]
+    innerHTML: string
+  }
+  const div = document.createElement('div') as unknown as ElementLike
+  div.innerHTML = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+      <defs>
+        <linearGradient id="g1" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stop-color="red"/>
+        </linearGradient>
+      </defs>
+      <g fill="#ff0000">
+        <-- an HTML-style bogus comment the parser tolerates -->
+        <path id="p1" d="M0 0h10v10H0z"/>
+      </g>
+    </svg>`
+  const svg = div.querySelector('svg')
+  expect(svg).not.toBeNull()
+  expect(svg!.nodeName.toLowerCase()).toBe('svg')
+  expect(svg!.getAttribute('width')).toBe('16')
+  expect(svg!.firstElementChild?.nodeName.toLowerCase()).toBe('defs')
+  expect(svg!.querySelectorAll('stop')).toHaveLength(1)
+  expect(svg!.querySelector('#g1')?.getAttribute('gradientUnits')).toBe('userSpaceOnUse')
+  expect(svg!.querySelector('.nothing')).toBeNull()
+  const group = svg!.children[1]!
+  expect(group.id).toBe('')
+  expect(group.children).toHaveLength(1)
+  expect(group.children[0]!.id).toBe('p1')
+  expect(group.querySelector('path')?.getAttribute('fill')).toBeNull()
+  expect(svg!.querySelector('#p1')?.getAttribute('d')).toBe('M0 0h10v10H0z')
+  // The serialized innerHTML keeps the parsed markup.
+  expect(div.innerHTML).toContain('<path id="p1" d="M0 0h10v10H0z"/>')
+
+  const parser = new (globalThis as unknown as { DOMParser: new () => { parseFromString: (text: string) => { documentElement: ElementLike, getElementsByTagName: (name: string) => readonly ElementLike[] } } }).DOMParser()
+  const parsed = parser.parseFromString('<root><item a="1"/></root>')
+  expect(parsed.documentElement.tagName).toBe('root')
+  expect(parsed.getElementsByTagName('item')[0]!.getAttribute('a')).toBe('1')
+
+  // A video element `pixi.js` probes for codecs plays none, without throwing.
+  const video = document.createElement('video') as unknown as { canPlayType: (type: string) => string }
+  expect(video.canPlayType('video/mp4')).toBe('')
+})

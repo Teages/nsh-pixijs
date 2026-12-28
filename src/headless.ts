@@ -90,13 +90,10 @@ export async function createHeadlessPixiApp(options: HeadlessPixiAppOptions = {}
       return image
     }, (source) => {
       // A canvas `pixi.js` drew text into (a `Text`'s, a `BitmapFont` page's): its Rust canvas, copied to the texture without the pixels crossing JS.
+      // A WebGPU-backed canvas (one `extract` made) has no Rust 2D canvas: `imageOf` reads its pixels back as a bitmap.
       if (!(source instanceof VirtualCanvas))
         return undefined
-      const native = source.nativeCanvas2D
-      if (native === undefined) {
-        throw new GpuError('copyExternalImageToTexture: the canvas was never asked for a 2D context (getContext("2d")), so it has no pixels to copy', 'validation')
-      }
-      return native
+      return source.nativeCanvas2D
     })
     const gpu = webgpu
     await ensurePixiRuntime({ gpu: gpu.gpu })

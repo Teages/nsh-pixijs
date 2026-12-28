@@ -147,18 +147,30 @@ webgpu_enum!(texture_formats, TextureFormat, "texture format", texture_format, w
     "astc-4x4-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::UnormSrgb },
     "astc-5x4-unorm" => TextureFormat::Astc { block: AstcBlock::B5x4, channel: AstcChannel::Unorm },
     "astc-5x4-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B5x4, channel: AstcChannel::UnormSrgb },
+    "astc-5x5-unorm" => TextureFormat::Astc { block: AstcBlock::B5x5, channel: AstcChannel::Unorm },
+    "astc-5x5-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B5x5, channel: AstcChannel::UnormSrgb },
     "astc-6x5-unorm" => TextureFormat::Astc { block: AstcBlock::B6x5, channel: AstcChannel::Unorm },
     "astc-6x5-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B6x5, channel: AstcChannel::UnormSrgb },
+    "astc-6x6-unorm" => TextureFormat::Astc { block: AstcBlock::B6x6, channel: AstcChannel::Unorm },
+    "astc-6x6-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B6x6, channel: AstcChannel::UnormSrgb },
     "astc-8x5-unorm" => TextureFormat::Astc { block: AstcBlock::B8x5, channel: AstcChannel::Unorm },
     "astc-8x5-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B8x5, channel: AstcChannel::UnormSrgb },
     "astc-8x6-unorm" => TextureFormat::Astc { block: AstcBlock::B8x6, channel: AstcChannel::Unorm },
     "astc-8x6-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B8x6, channel: AstcChannel::UnormSrgb },
+    "astc-8x8-unorm" => TextureFormat::Astc { block: AstcBlock::B8x8, channel: AstcChannel::Unorm },
+    "astc-8x8-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B8x8, channel: AstcChannel::UnormSrgb },
     "astc-10x5-unorm" => TextureFormat::Astc { block: AstcBlock::B10x5, channel: AstcChannel::Unorm },
     "astc-10x5-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B10x5, channel: AstcChannel::UnormSrgb },
     "astc-10x6-unorm" => TextureFormat::Astc { block: AstcBlock::B10x6, channel: AstcChannel::Unorm },
     "astc-10x6-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B10x6, channel: AstcChannel::UnormSrgb },
+    "astc-10x8-unorm" => TextureFormat::Astc { block: AstcBlock::B10x8, channel: AstcChannel::Unorm },
+    "astc-10x8-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B10x8, channel: AstcChannel::UnormSrgb },
+    "astc-10x10-unorm" => TextureFormat::Astc { block: AstcBlock::B10x10, channel: AstcChannel::Unorm },
+    "astc-10x10-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B10x10, channel: AstcChannel::UnormSrgb },
     "astc-12x10-unorm" => TextureFormat::Astc { block: AstcBlock::B12x10, channel: AstcChannel::Unorm },
     "astc-12x10-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B12x10, channel: AstcChannel::UnormSrgb },
+    "astc-12x12-unorm" => TextureFormat::Astc { block: AstcBlock::B12x12, channel: AstcChannel::Unorm },
+    "astc-12x12-unorm-srgb" => TextureFormat::Astc { block: AstcBlock::B12x12, channel: AstcChannel::UnormSrgb },
 });
 
 webgpu_enum!(vertex_formats, VertexFormat, "vertex format", vertex_format, webgpu_vertex_format {
@@ -1171,6 +1183,25 @@ mod tests {
         };
         assert_eq!(texture_format("astc-4x4-unorm").expect("astc"), astc);
         assert_eq!(webgpu_format(astc), "astc-4x4-unorm");
+    }
+
+    /// Every ASTC footprint WebGPU names (all fourteen) parses and round-trips,
+    /// both linear and sRGB, including the square footprints PixiJS's ASTC
+    /// uploader probes.
+    #[test]
+    fn every_astc_footprint_round_trips() {
+        for footprint in [
+            "4x4", "5x4", "5x5", "6x5", "6x6", "8x5", "8x6", "8x8", "10x5", "10x6", "10x8",
+            "10x10", "12x10", "12x12",
+        ] {
+            for suffix in ["", "-srgb"] {
+                let name = format!("astc-{footprint}-unorm{suffix}");
+                let format =
+                    texture_format(&name).unwrap_or_else(|error| panic!("{name}: {error}"));
+                assert_eq!(webgpu_format(format), name);
+            }
+        }
+        assert!(texture_format("astc-7x7-unorm").is_err());
     }
 
     /// The vertex format table round-trips WebGPU's names.

@@ -114,7 +114,7 @@ pub(crate) struct TextureRes {
 }
 
 impl TextureRes {
-    /// The size of its mip level `level`.
+    /// The size of its mip level `level`, in texels as the API reports it.
     pub(crate) fn mip_size(&self, level: u32) -> Extent3d {
         let shrink = |n: u32| std::cmp::max(1, n >> level);
         Extent3d {
@@ -125,6 +125,21 @@ impl TextureRes {
             } else {
                 self.size.depth_or_array_layers
             },
+        }
+    }
+
+    /// The physical size of its mip level `level`: compressed formats round
+    /// each side up to whole blocks, and copies address whole blocks.
+    pub(crate) fn mip_physical_size(&self, level: u32) -> Extent3d {
+        let mip = self.mip_size(level);
+        let (block_width, block_height) = self.format.block_dimensions();
+        if block_width == 1 && block_height == 1 {
+            return mip;
+        }
+        Extent3d {
+            width: mip.width.div_ceil(block_width) * block_width,
+            height: mip.height.div_ceil(block_height) * block_height,
+            ..mip
         }
     }
 }
@@ -334,6 +349,20 @@ impl WgpuDevice {
 
     // --- The surface --------------------------------------------------------------------------
 
+    /// The width in pixels of the frame `readbackRgba` reads: the last one
+    /// presented, 0 until one is.
+    #[getter]
+    pub fn presented_width(&self) -> u32 {
+        self.slot.front().map_or(0, |(_, width, _, _)| width)
+    }
+
+    /// The height in pixels of the frame `readbackRgba` reads: the last one
+    /// presented, 0 until one is.
+    #[getter]
+    pub fn presented_height(&self) -> u32 {
+        self.slot.front().map_or(0, |(_, _, height, _)| height)
+    }
+
     /// The frame shown now, the last one presented, read back: `width ×
     /// height × 4` bytes of RGBA8, rows from the top, tight (no padding
     /// between the rows). A `Bgra8Unorm` surface (a macOS view's) comes back
@@ -356,7 +385,59 @@ impl WgpuDevice {
                 "the surface's frame is {width} × {height} pixels: nothing to read back"
             ));
         }
-        let unpremultiply = unpremultiply.unwrap_or(true);
+        self.read_texture_rgba(
+            texture.as_ref(),
+            (width, height),
+            format,
+            unpremultiply.unwrap_or(true),
+        )
+    }
+
+    /// `readbackTextureRgba`: the pixels of any 2D texture of the device (a
+    /// canvas's off-screen image, what `drawImage`/`toDataURL`/`extract` read
+    /// after copying into a WebGPU canvas), as tight straight RGBA rows from
+    /// the top. Needs `COPY_SRC` on the texture, as a browser's readback does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn readback_texture_rgba(
+        &self,
+        texture_id: u32,
+        unpremultiply: Option<bool>,
+    ) -> Result<Vec<u8>, String> {
+        let texture = self.textures.get(texture_id)?;
+        if !texture.usage.contains(TextureUsages::COPY_SRC) {
+            return Err(format!(
+                "texture {texture_id} is not readable: no COPY_SRC usage"
+            ));
+        }
+        if texture.dimension != wgpu::TextureDimension::D2 {
+            return Err(format!(
+                "texture {texture_id} is {dimension:?}: only a 2D texture can be read back into a canvas",
+                dimension = texture.dimension
+            ));
+        }
+        let size = texture.mip_size(0);
+        if size.width == 0 || size.height == 0 {
+            return Err(format!(
+                "texture {texture_id} is {} × {} pixels: nothing to read back",
+                size.width, size.height
+            ));
+        }
+        self.read_texture_rgba(
+            texture.raw.as_ref(),
+            (size.width, size.height),
+            texture.format,
+            unpremultiply.unwrap_or(true),
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_texture_rgba(
+        &self,
+        texture: &wgpu::Texture,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+        unpremultiply: bool,
+    ) -> Result<Vec<u8>, String> {
         let bgra = matches!(
             format,
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
@@ -378,7 +459,7 @@ impl WgpuDevice {
             });
         encoder.copy_texture_to_buffer(
             TexelCopyTextureInfo {
-                texture: &texture,
+                texture,
                 mip_level: 0,
                 origin: Origin3d::ZERO,
                 aspect: TextureAspect::All,
@@ -502,7 +583,21 @@ impl WgpuDevice {
         let desc: TextureDesc = convert::parse("createTexture", &desc_json)?;
         let format = convert::texture_format(&desc.format)?;
         let dimension = convert::dimension(&desc.dimension)?;
-        let usage = convert::texture_usage(desc.usage)?;
+        let mut usage = convert::texture_usage(desc.usage)?;
+        // PixiJS marks every sampled texture render-attached (only a compressed
+        // upload skips it). `rg11b10ufloat` is renderable only with the adapter's
+        // `rg11b10ufloat-renderable` feature; on a device without it (Apple's
+        // Metal adapter, for one), keeping the bit would make the texture invalid
+        // instead of sampleable, so the unused attachment bits are dropped.
+        if format == wgpu::TextureFormat::Rg11b10Ufloat
+            && usage.contains(TextureUsages::RENDER_ATTACHMENT)
+            && !self
+                .device
+                .features()
+                .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            usage.remove(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT);
+        }
         let size = desc.size.to_wgpu()?;
         if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
             return Err("a texture's size is at least 1 in every dimension".to_owned());
@@ -593,14 +688,44 @@ impl WgpuDevice {
             )
         })?;
         let layers = texture.size.depth_or_array_layers;
-        let layer_count = view_range(
-            "baseArrayLayer",
-            "arrayLayerCount",
-            layers,
-            desc.base_array_layer,
-            desc.array_layer_count,
-        )
-        .map_err(|e| format!("texture {texture_id} has {layers} layers: {e}"))?;
+        // WebGPU resolves arrayLayerCount to 1, and ignores baseArrayLayer, for
+        // 1D/2D/3D views (a 2D view of an array still selects its base layer).
+        // Passing the texture's full layer count to a 3D view is invalid: wgpu
+        // refuses an array layer count above 1 for D3.
+        let (base_array_layer, array_layer_count) = match dimension {
+            TextureViewDimension::D1 | TextureViewDimension::D2 => {
+                if let Some(count) = desc.array_layer_count
+                    && count != 1
+                {
+                    return Err(format!(
+                        "texture {texture_id}: a {dimension:?} view has arrayLayerCount 1, not {count}"
+                    ));
+                }
+                (desc.base_array_layer, None)
+            }
+            TextureViewDimension::D3 => {
+                if let Some(count) = desc.array_layer_count
+                    && count != 1
+                {
+                    return Err(format!(
+                        "texture {texture_id}: a {dimension:?} view has arrayLayerCount 1, not {count}"
+                    ));
+                }
+                // The spec ignores the layer range for a 3D view.
+                (0, None)
+            }
+            _ => {
+                let layer_count = view_range(
+                    "baseArrayLayer",
+                    "arrayLayerCount",
+                    layers,
+                    desc.base_array_layer,
+                    desc.array_layer_count,
+                )
+                .map_err(|e| format!("texture {texture_id} has {layers} layers: {e}"))?;
+                (desc.base_array_layer, Some(layer_count))
+            }
+        };
         let view = Arc::new(texture.raw.create_view(&TextureViewDescriptor {
             label: desc.label.as_deref(),
             format: Some(format),
@@ -608,8 +733,8 @@ impl WgpuDevice {
             aspect,
             base_mip_level: desc.base_mip_level,
             mip_level_count: Some(mips),
-            base_array_layer: desc.base_array_layer,
-            array_layer_count: Some(layer_count),
+            base_array_layer,
+            array_layer_count,
             ..Default::default()
         }));
         let id = self.fresh_id();
@@ -749,7 +874,7 @@ impl WgpuDevice {
         origin: wgpu::Origin3d,
         size: Extent3d,
     ) -> Result<(), String> {
-        let mip = texture.mip_size(level);
+        let mip = texture.mip_physical_size(level);
         let inside = level < texture.mip_level_count
             && origin
                 .x

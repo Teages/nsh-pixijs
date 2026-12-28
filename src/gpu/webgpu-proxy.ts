@@ -681,6 +681,7 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
             : json.idOf(attachment.resolveTarget, `colorAttachments[${index}].resolveTarget`),
           loadOp: attachment.loadOp,
           storeOp: attachment.storeOp,
+          depthSlice: attachment.depthSlice,
           clearValue: attachment.clearValue === undefined
             ? undefined
             : json.color(attachment.clearValue),
@@ -961,24 +962,59 @@ function aligned(bytes: Uint8Array, length: number): Uint8Array {
 export class GpuCanvasContext implements globalThis.GPUCanvasContext {
   private configuration: GPUCanvasConfiguration | undefined
   private texture: GpuTexture | undefined
+  /** An unbound canvas's own texture: sized and formatted by `configure`, not the surface's swapchain. */
+  private canvasTexture: GpuTexture | undefined
+  private canvasTextureKey = ''
+  private deviceRef: GpuDevice
+  private hostRef: () => AnyHostDevice
 
   constructor(
     readonly canvas: HTMLCanvasElement | OffscreenCanvas,
-    readonly device: GpuDevice,
-    private readonly host: () => AnyHostDevice,
-  ) {}
+    device: GpuDevice,
+    host: () => AnyHostDevice,
+    /** Called when `configure` moves the context to another device (an unbound canvas's own lazy device is let go). */
+    private readonly onRebind?: () => void,
+    /** Whether the canvas draws into the device's surface back buffer; a canvas made without one keeps its own texture. */
+    private readonly surfaceBacked = true,
+  ) {
+    this.deviceRef = device
+    this.hostRef = host
+  }
+
+  /** The device the context is configured with (its own until `configure` says otherwise). */
+  get device(): GpuDevice {
+    return this.deviceRef
+  }
 
   configure(configuration: GPUCanvasConfiguration): void {
-    if (configuration.device !== this.device) {
-      throw new GpuError('GPUCanvasContext.configure: the device is not the one this canvas is on')
+    const device = configuration.device as GpuDevice
+    if (!(device instanceof GpuDevice))
+      throw new GpuError('GPUCanvasContext.configure: the device is not one of this backend')
+    if (device !== this.deviceRef) {
+      if (device.isDestroyed)
+        throw new GpuError('GPUCanvasContext.configure: the device is destroyed')
+      // As in a browser, a canvas may be configured with any device of the
+      // adapter from now on; its textures come from that device's surface.
+      this.deviceRef.detachContext(this)
+      device.attachContext(this)
+      this.deviceRef = device
+      this.hostRef = () => device.host
+      this.onRebind?.()
     }
     this.configuration = configuration
     this.texture = undefined
+    // A configured canvas starts a new frame/format: its old off-screen texture is let go.
+    this.canvasTexture?.destroy()
+    this.canvasTexture = undefined
+    this.canvasTextureKey = ''
   }
 
   unconfigure(): void {
     this.configuration = undefined
     this.texture = undefined
+    this.canvasTexture?.destroy()
+    this.canvasTexture = undefined
+    this.canvasTextureKey = ''
   }
 
   /**
@@ -991,19 +1027,74 @@ export class GpuCanvasContext implements globalThis.GPUCanvasContext {
     if (this.configuration === undefined) {
       throw new GpuError('GPUCanvasContext.getCurrentTexture: the context is not configured')
     }
+    if (!this.surfaceBacked)
+      return this.offscreenTexture()
     if (this.texture !== undefined)
       return this.texture
-    const acquired = JSON.parse(onHost(() => this.host().acquireSurfaceTexture())) as { textureId: number, width: number, height: number, format: GPUTextureFormat }
-    const texture = new GpuTexture(acquired.textureId, this.device, {
+    const acquired = JSON.parse(onHost(() => this.hostRef().acquireSurfaceTexture())) as { textureId: number, width: number, height: number, format: GPUTextureFormat }
+    const texture = new GpuTexture(acquired.textureId, this.deviceRef, {
       width: acquired.width,
       height: acquired.height,
       format: acquired.format,
       usage: 0x1F,
       label: 'nsh-pixijs surface',
     }, true)
-    this.device.surfaceAcquired(acquired.textureId)
+    this.deviceRef.surfaceAcquired(acquired.textureId)
     this.texture = texture
     return texture
+  }
+
+  /** The persistent texture of a canvas that is not backed by the device's surface. */
+  private offscreenTexture(): GpuTexture {
+    const configuration = this.configuration!
+    const canvas = this.canvas as { width?: number, height?: number }
+    const width = Math.max(1, Math.floor(Number(canvas.width) || 0))
+    const height = Math.max(1, Math.floor(Number(canvas.height) || 0))
+    const format = configuration.format ?? 'bgra8unorm'
+    const usage = configuration.usage ?? 0x10
+    const key = `${width}x${height}:${format}:${usage}`
+    if (this.canvasTexture === undefined || this.canvasTextureKey !== key) {
+      this.canvasTexture?.destroy()
+      const texture = this.deviceRef.createTexture({
+        label: 'nsh-pixijs canvas',
+        size: { width, height, depthOrArrayLayers: 1 },
+        format,
+        usage,
+      }) as GpuTexture
+      this.canvasTexture = texture
+      this.canvasTextureKey = key
+      return texture
+    }
+    return this.canvasTexture
+  }
+
+  /**
+   * The pixels the canvas last drew, as straight RGBA rows from the top (or
+   * premultiplied with `unpremultiply` false): what reading a WebGPU-backed
+   * canvas draws (`drawImage`, `toDataURL`) and `extract` copies into a 2D canvas.
+   */
+  readbackPixels(unpremultiply = true): { data: Uint8Array, width: number, height: number } {
+    const host = this.hostRef() as AnyHostDevice & {
+      readbackRgba?: (unpremultiply?: boolean) => Uint8Array
+      readonly presentedWidth?: number
+      readonly presentedHeight?: number
+    }
+    if (!this.surfaceBacked) {
+      if (this.configuration === undefined)
+        throw new GpuError('GPUCanvasContext: the canvas is not configured')
+      const texture = this.canvasTexture ?? this.getCurrentTexture() as GpuTexture
+      if (typeof host.readbackTextureRgba !== 'function')
+        throw new GpuError('GPUCanvasContext: this device cannot read a texture back')
+      const data = onHost(() => host.readbackTextureRgba!(json.idOf(texture, 'texture'), unpremultiply))
+      return { data, width: texture.width, height: texture.height }
+    }
+    if (typeof host.readbackRgba !== 'function')
+      throw new GpuError('GPUCanvasContext: this device cannot read a canvas back')
+    return {
+      data: onHost(() => host.readbackRgba!(unpremultiply)),
+      width: host.presentedWidth ?? 0,
+      height: host.presentedHeight ?? 0,
+    }
   }
 
   /** After a present: the next texture is the buffer just drawn into, which is the one shown now. */
@@ -1046,6 +1137,8 @@ export class GpuDevice implements globalThis.GPUDevice {
     readonly imageOf: (source: GPUCopyExternalImageSource) => unknown,
     /** The host's canvas 2D of `source`, when it is one (`undefined`: it is an image); asked first. */
     readonly canvasOf: (source: GPUCopyExternalImageSource) => unknown = notACanvas,
+    /** Whether destroying this device disposes the shared host; a second `requestDevice()` proxy leaves it for the first. */
+    private readonly ownsHost = true,
   ) {
     this.host = host
     this.label = `nsh-pixijs surface ${host.surfaceId}`
@@ -1072,7 +1165,8 @@ export class GpuDevice implements globalThis.GPUDevice {
       return
     this.destroyed = true
     this.lose({ reason: 'destroyed', message: 'nsh-pixijs: the device was destroyed' })
-    onHost(() => this.host.dispose())
+    if (this.ownsHost)
+      onHost(() => this.host.dispose())
   }
 
   pushErrorScope(filter: GPUErrorFilter): void {
@@ -1191,11 +1285,21 @@ export class GpuDevice implements globalThis.GPUDevice {
     return new GpuCommandEncoder(descriptor?.label, this)
   }
 
-  /** A canvas context on this device, for `canvas`. */
-  canvasContext(canvas: HTMLCanvasElement | OffscreenCanvas): GpuCanvasContext {
-    const context = new GpuCanvasContext(canvas, this, () => this.host)
+  /** A canvas context on this device, for `canvas`; `onRebind` hears a `configure` that moves it to another device. `surfaceBacked` false gives an off-screen canvas its own texture. */
+  canvasContext(canvas: HTMLCanvasElement | OffscreenCanvas, onRebind?: () => void, surfaceBacked = true): GpuCanvasContext {
+    const context = new GpuCanvasContext(canvas, this, () => this.host, onRebind, surfaceBacked)
     this.contexts.add(context)
     return context
+  }
+
+  /** Registers a context configured with this device (a context rebinding from another device). */
+  attachContext(context: GpuCanvasContext): void {
+    this.contexts.add(context)
+  }
+
+  /** Unregisters a context configured away from this device. */
+  detachContext(context: GpuCanvasContext): void {
+    this.contexts.delete(context)
   }
 
   private live(what: string): void {
@@ -1266,7 +1370,11 @@ export class GpuAdapter implements globalThis.GPUAdapter {
     description: 'NSH GPU view device',
   }
 
-  constructor(readonly device: GpuDevice) {}
+  constructor(
+    readonly device: GpuDevice,
+    /** Makes another device proxy sharing the same host: a browser's `requestDevice` makes a device of its own. */
+    private readonly spawn: () => GpuDevice = () => device,
+  ) {}
 
   get features(): ReadonlySet<GPUFeatureName> {
     return this.device.features
@@ -1277,16 +1385,16 @@ export class GpuAdapter implements globalThis.GPUAdapter {
   }
 
   /**
-   * The device there is (the host opened one already; what is asked for is
-   * not made again), unless it is destroyed: a destroyed device is not handed
-   * out again, or a renderer restoring a lost one (`pixi.js` asks the adapter
-   * for a new device on `lost`) would be handed the destroyed one, and ask
-   * again, for as long as it runs.
+   * A device over the same host, unless the primary one is destroyed: a
+   * destroyed device is not handed out again, or a renderer restoring a lost
+   * one (`pixi.js` asks the adapter for a new device on `lost`) would ask
+   * again, for as long as it runs. Each device proxy has its own `destroy()`,
+   * so destroying a second renderer does not destroy the first renderer's.
    */
   async requestDevice(): Promise<GPUDevice> {
     if (this.device.isDestroyed)
       throw new GpuError('GPUAdapter.requestDevice: the device of this adapter is destroyed')
-    return this.device
+    return this.spawn()
   }
 }
 
@@ -1322,7 +1430,9 @@ export interface WebGPUDevice {
  */
 export function createWebGPUDevice(host: HostGpuDevice, backend: HostGpuBackend, imageOf: (source: GPUCopyExternalImageSource) => any = unsupportedImage, canvasOf?: (source: GPUCopyExternalImageSource) => unknown): WebGPUDevice {
   const device = new GpuDevice(host, backend, imageOf, canvasOf)
-  const adapter = new GpuAdapter(device)
+  // Each `requestDevice()` has its own lifecycle, as a browser's does, over
+  // the one host: destroying a second renderer's device keeps the first's.
+  const adapter = new GpuAdapter(device, () => new GpuDevice(host, backend, imageOf, canvasOf, false))
   return {
     device,
     adapter,

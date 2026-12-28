@@ -19,6 +19,14 @@ export interface XmlElement {
   readonly childNodes: readonly XmlNode[]
   /** The child elements. */
   readonly children: readonly XmlElement[]
+  /** The tag as the DOM's `nodeName` reports it (`tagName` here). */
+  readonly nodeName: string
+  /** The tag without its namespace prefix. */
+  readonly localName: string
+  /** The `id` attribute, or `''`. */
+  readonly id: string
+  readonly firstChild: XmlNode | null
+  readonly firstElementChild: XmlElement | null
   parentNode: XmlElement | null
   /** An attribute's value, or `null` when it is not set (as the DOM's). */
   getAttribute: (name: string) => string | null
@@ -26,6 +34,10 @@ export interface XmlElement {
   hasAttribute: (name: string) => boolean
   /** The element and its descendants with `tagName`, in document order (`*`: every element). */
   getElementsByTagName: (tagName: string) => XmlElement[]
+  /** The first descendant matching a simple selector (`tag`, `#id`, `.class`, combined); `null` when none. */
+  querySelector: (selector: string) => XmlElement | null
+  /** The descendants matching `selector` (comma-separated simple selectors), in document order. */
+  querySelectorAll: (selector: string) => XmlElement[]
   /** The text of the element's descendants, concatenated. */
   readonly textContent: string
 }
@@ -54,6 +66,29 @@ class Element implements XmlElement {
     readonly attributes: Readonly<Record<string, string>>,
   ) {}
 
+  get nodeName(): string {
+    return this.tagName
+  }
+
+  get localName(): string {
+    const colon = this.tagName.indexOf(':')
+    return colon < 0
+      ? this.tagName
+      : this.tagName.slice(colon + 1)
+  }
+
+  get id(): string {
+    return this.attributes.id ?? ''
+  }
+
+  get firstChild(): XmlNode | null {
+    return this.childNodes[0] ?? null
+  }
+
+  get firstElementChild(): XmlElement | null {
+    return this.children[0] ?? null
+  }
+
   appendChild(child: XmlNode): void {
     child.parentNode = this
     this.childNodes.push(child)
@@ -75,12 +110,108 @@ class Element implements XmlElement {
     return descendants(this, tagName)
   }
 
+  querySelector(selector: string): XmlElement | null {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+
+  querySelectorAll(selector: string): XmlElement[] {
+    const selectors = selector.split(',').map(part => part.trim()).filter(part => part.length > 0)
+    if (selectors.length === 0)
+      return []
+    const found: XmlElement[] = []
+    const visit = (node: XmlElement) => {
+      for (const child of node.children) {
+        if (selectors.some(part => matchesSelector(child, part)))
+          found.push(child)
+        visit(child)
+      }
+    }
+    visit(this)
+    return found
+  }
+
   get textContent(): string {
     let text = ''
     for (const child of this.childNodes)
       text += child.textContent
     return text
   }
+}
+
+/** Whether `element` matches a simple selector: a tag name, `#id`, `.class`, or several combined. */
+function matchesSelector(element: XmlElement, selector: string): boolean {
+  if (selector === '*')
+    return true
+  let rest = selector
+  const tag = /^[a-z_][\w:-]*/i.exec(rest)
+  if (tag !== null) {
+    if (element.tagName.toLowerCase() !== tag[0].toLowerCase())
+      return false
+    rest = rest.slice(tag[0].length)
+  }
+  while (rest.length > 0) {
+    if (rest[0] === '#') {
+      const id = /^#([\w-]+)/.exec(rest)
+      if (id === null || element.id !== id[1])
+        return false
+      rest = rest.slice(id[0].length)
+    }
+    else if (rest[0] === '.') {
+      const cls = /^\.([\w-]+)/.exec(rest)
+      if (cls === null)
+        return false
+      const classes = (element.attributes.class ?? '').split(/\s+/)
+      if (!classes.includes(cls[1]!))
+        return false
+      rest = rest.slice(cls[0].length)
+    }
+    else {
+      return false
+    }
+  }
+  return rest.length === 0
+}
+
+/** An HTML `div` over the XML parser: `innerHTML` sets its children, `querySelector` finds them. */
+export interface XmlDivElement extends XmlElement {
+  innerHTML: string
+}
+
+class DivElement extends Element implements XmlDivElement {
+  constructor() {
+    super('div', {})
+  }
+
+  get innerHTML(): string {
+    return this.childNodes.map(serializeNode).join('')
+  }
+
+  set innerHTML(html: string) {
+    this.childNodes.length = 0
+    this.children.length = 0
+    const text = String(html)
+    if (text.length === 0)
+      return
+    const fragment = parseXML(`<div>${text}</div>`, true)
+    for (const child of [...fragment.documentElement.childNodes])
+      this.appendChild(child)
+  }
+}
+
+/** A standalone `div` element (`document.createElement('div')`), whose `innerHTML` parses HTML/SVG fragments. */
+export function createXmlDivElement(): XmlDivElement {
+  return new DivElement()
+}
+
+function serializeNode(node: XmlNode): string {
+  if (node.nodeType === 3)
+    return node.textContent
+  const attributes = Object.entries(node.attributes)
+    .map(([name, value]) => ` ${name}="${value.replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"`)
+    .join('')
+  if (node.children.length === 0 && node.textContent.length === 0)
+    return `<${node.tagName}${attributes}/>`
+  return `<${node.tagName}${attributes}>${node.childNodes.map(serializeNode).join('')}</${node.tagName}>`
 }
 
 class Text implements XmlText {
@@ -135,10 +266,10 @@ function unknownEntity(entity: string, at: number): string {
  * with single- or double-quoted attributes, and text with its entities
  * decoded. Mixed content keeps its order in `childNodes`.
  */
-export function parseXML(xml: string): XmlDocument {
+export function parseXML(xml: string, lenient = false): XmlDocument {
   if (typeof xml !== 'string')
     throw new TypeError(`parseXML: XML text is a string, not ${typeof xml}`)
-  const parser = new Parser(xml)
+  const parser = new Parser(xml, lenient)
   parser.skipProlog()
   if (parser.done())
     throw new SyntaxError('parseXML: no root element')
@@ -161,7 +292,7 @@ export function parseXML(xml: string): XmlDocument {
 class Parser {
   at = 0
 
-  constructor(private readonly xml: string) {}
+  constructor(private readonly xml: string, private readonly lenient: boolean) {}
 
   done(): boolean {
     return this.at >= this.xml.length
@@ -302,10 +433,26 @@ class Parser {
         this.until('?>', 'a processing instruction')
         continue
       }
-      if (this.rest()[0] === '<')
+      if (this.rest()[0] === '<') {
+        const next = this.xml[this.at + 1] ?? ''
+        if (this.lenient && !/[:\w/!?]/.test(next)) {
+          // HTML's tokenizer keeps a stray `<` as text (or eats a bogus
+          // `<!--`-like run as a comment until `>`); SVG markup in `div.innerHTML`
+          // has such comments (`<-- dot -->`), which the DOM ignores when
+          // PixiJS reads `children`.
+          const end = this.xml.indexOf('<', this.at + 1)
+          const stop = end < 0
+            ? this.xml.length
+            : end
+          element.appendChild(new Text(this.xml.slice(this.at, stop)))
+          this.at = stop
+          continue
+        }
         element.appendChild(this.element())
-      else
+      }
+      else {
         element.appendChild(new Text(this.text()))
+      }
     }
   }
 

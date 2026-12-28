@@ -23,12 +23,13 @@ import type { NativeImageBitmap } from 'nsh-pixijs/native'
 /// <reference path="./globals.d.ts" />
 /// <reference path="./gpu/webgpu.d.ts" />
 import { DOMAdapter } from 'pixi.js'
-import { nshPixiAdapter } from './adapter'
+import { nshPixiAdapter, VirtualCanvas } from './adapter'
 import { NshCanvasRenderingContext2D } from './canvas2d'
 import { hasBrowserDom } from './env'
 import { FontFace, FontFaceSet } from './fonts'
 import { nshGpuBackend } from './gpu/backend'
 import { WEBGPU_CONSTANTS } from './gpu/constants'
+import { createXmlDivElement, parseXML } from './xml'
 
 // --- Events ------------------------------------------------------------------------------------------------
 
@@ -258,7 +259,59 @@ export class Image extends ImageBitmap {
     const sequence = ++this.loadSequence
     this.completeValue = false
     this.dropNative()
+    if (this.tryLoadDataUrl(url, sequence))
+      return
     this.pending = this.load(url, sequence)
+  }
+
+  /**
+   * A `data:` URL decodes now, without waiting for a task: a tiny PNG or an
+   * SVG drawn into a canvas has its size and pixels the moment `src` is set,
+   * as `pixi.js`'s `extract.image` and `loadSvg` read them right after
+   * assigning `src` (and as a browser's in-memory data URL effectively does).
+   */
+  private tryLoadDataUrl(url: string, sequence: number): boolean {
+    const comma = url.indexOf(',')
+    if (!url.startsWith('data:') || comma < 0)
+      return false
+    const header = url.slice(5, comma)
+    const payload = url.slice(comma + 1)
+    let bytes: Uint8Array
+    try {
+      if (header.endsWith(';base64')) {
+        const binary = atob(payload)
+        bytes = new Uint8Array(binary.length)
+        for (let i = 0; i < binary.length; i++)
+          bytes[i] = binary.charCodeAt(i)
+      }
+      else {
+        bytes = new TextEncoder().encode(decodeURIComponent(payload))
+      }
+    }
+    catch {
+      return false
+    }
+    try {
+      const bitmap = nshGpuBackend.decodeImage(bytes)
+      if (sequence !== this.loadSequence) {
+        bitmap.close()
+        return true
+      }
+      this.adoptNative(bitmap)
+    }
+    catch {
+      // Let the asynchronous path fetch and report the decode error as a load event.
+      return false
+    }
+    this.completeValue = true
+    this.pending = Promise.resolve().then(() => {
+      if (sequence !== this.loadSequence)
+        return
+      const event = new Event('load')
+      this.onload?.(event)
+      this.dispatchEvent(event)
+    })
+    return true
   }
 
   /** The image's width in pixels: its decoded width once loaded, the constructor's attribute before. */
@@ -359,12 +412,20 @@ export async function createImageBitmap(source: ImageBitmapSource, options?: Ima
   throw new TypeError(`createImageBitmap: a Blob, an ArrayBuffer or a view of one, an ImageData or an ImageBitmap, not ${typeof source}`)
 }
 
-/** The `NativeImageBitmap` behind an `ImageBitmap`, or the image of raw pixels of an `ImageData`; `undefined` for anything else. */
+/** The `NativeImageBitmap` behind an `ImageBitmap`, the pixels of an `ImageData`, or the pixels read back from a WebGPU-backed canvas; `undefined` for anything else. */
 export function nativeImageOf(source: unknown): NativeImageBitmap | undefined {
   if (source instanceof ImageBitmap)
     return source.native
   if (source instanceof ImageData)
     return nshGpuBackend.createImage(source.width, source.height, new Uint8Array(source.data.buffer, source.data.byteOffset, source.data.byteLength))
+  if (typeof source === 'object' && source !== null) {
+    const readPixels = (source as { readPixels?: () => { data: Uint8Array, width: number, height: number } | undefined }).readPixels
+    if (typeof readPixels === 'function') {
+      const pixels = readPixels.call(source)
+      if (pixels !== undefined && pixels.width > 0 && pixels.height > 0)
+        return nshGpuBackend.createImage(pixels.width, pixels.height, pixels.data)
+    }
+  }
   return undefined
 }
 
@@ -399,7 +460,39 @@ function defineGlobal(name: string, value: unknown): void {
   })
 }
 
-/** A document for `pixi.js`: an `EventTarget` it listens on, that makes canvases. */
+/**
+ * A `video` element as `pixi.js` probes one: no format plays (no codecs
+ * here), and the properties a video source reads are present. `pixi.js`
+ * probes video formats while `Assets` detects its parsers, and a throw there
+ * would fail every load.
+ */
+class VideoElement extends EventTarget {
+  src = ''
+  crossOrigin: string | null = null
+  preload = ''
+  muted = false
+  loop = false
+  autoplay = false
+  playsInline = false
+  width = 0
+  height = 0
+  videoWidth = 0
+  videoHeight = 0
+  readyState = 0
+  currentTime = 0
+  duration = 0
+  readonly style: Record<string, string> = {}
+
+  canPlayType(_type: string): string {
+    return ''
+  }
+
+  load(): void {}
+  play(): Promise<void> { return Promise.resolve() }
+  pause(): void {}
+}
+
+/** A document for `pixi.js`: an `EventTarget` it listens on, that makes canvases and the elements it parses with. */
 function makeDocument(): Document {
   const document = new EventTarget() as Document & EventTarget
   return Object.assign(document, {
@@ -407,9 +500,20 @@ function makeDocument(): Document {
       const tag = tagName.toLowerCase()
       if (tag === 'canvas')
         return nshPixiAdapter.createCanvas(1, 1)
-      throw new Error(`document.createElement(${JSON.stringify(tagName)}): only canvases are made on native (there is no DOM)`)
+      if (tag === 'div')
+        return createXmlDivElement()
+      if (tag === 'video')
+        return new VideoElement()
+      throw new Error(`document.createElement(${JSON.stringify(tagName)}): only canvases, divs and videos are made on native (there is no DOM)`)
     },
   })
+}
+
+/** A `DOMParser` over `parseXML`: `parseFromString` answers the same document `parseXML` builds. */
+class XmlDomParser {
+  parseFromString(text: string, _type?: string): Document {
+    return parseXML(String(text)) as unknown as Document
+  }
 }
 
 let installing: Promise<void> | undefined
@@ -465,7 +569,9 @@ async function install(): Promise<void> {
   defineGlobal('ImageBitmap', ImageBitmap)
   defineGlobal('Image', Image)
   defineGlobal('createImageBitmap', createImageBitmap)
+  defineGlobal('OffscreenCanvas', VirtualCanvas)
   defineGlobal('CanvasRenderingContext2D', NshCanvasRenderingContext2D)
+  defineGlobal('DOMParser', XmlDomParser)
   defineGlobal('FontFace', FontFace)
   defineGlobal('FontFaceSet', FontFaceSet)
 

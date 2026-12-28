@@ -17,12 +17,12 @@
 // before drawing when a stop was added since; and the DOM's own forms (the
 // colors and the font as set, `letterSpacing` as a px string).
 //
-// What the Rust canvas has no call for says so by throwing (`createPattern`:
-// `FillPattern` text), never by drawing something else.
+// What the Rust canvas has no call for says so by throwing, never by drawing
+// something else.
 
 import type { NativeCanvas2D } from 'nsh-pixijs/native'
 import type { VirtualCanvas } from './adapter'
-import { NativeImageBitmap } from 'nsh-pixijs/native'
+import { NativeCanvasPattern, NativeImageBitmap } from 'nsh-pixijs/native'
 
 // --- Gradients -------------------------------------------------------------------------------------------------
 
@@ -114,15 +114,44 @@ export interface NshImageData {
   colorSpace: 'srgb'
 }
 
+/** A `CanvasPattern` (`createPattern`): pixels tiled as a fill or stroke, with a transform. */
+export class NshCanvasPattern {
+  constructor(readonly native: NativeCanvasPattern) {}
+
+  /** `CanvasPattern.setTransform(matrix)`: a `DOMMatrix2DInit` (`a`..`f` or `m11`..) or a PixiJS `Matrix` (`a`..`d`, `tx`, `ty`). */
+  setTransform(transform?: ArrayLike<number> | Record<string, number | undefined> | null): void {
+    if (transform === null || transform === undefined) {
+      this.native.setTransform(1, 0, 0, 1, 0, 0)
+      return
+    }
+    if ('length' in transform) {
+      const values = transform as ArrayLike<number>
+      this.native.setTransform(values[0] ?? 1, values[1] ?? 0, values[2] ?? 0, values[3] ?? 1, values[4] ?? 0, values[5] ?? 0)
+      return
+    }
+    const m = transform as Record<string, number | undefined>
+    this.native.setTransform(
+      m.a ?? m.m11 ?? 1,
+      m.b ?? m.m12 ?? 0,
+      m.c ?? m.m21 ?? 0,
+      m.d ?? m.m22 ?? 1,
+      m.e ?? m.tx ?? m.m41 ?? 0,
+      m.f ?? m.ty ?? m.m42 ?? 0,
+    )
+  }
+}
+
 // --- The state this side keeps ----------------------------------------------------------------------------------
+
+type Paint = string | NshCanvasGradient | NshCanvasPattern
 
 interface State {
   font: string
   textBaseline: string
   textAlign: string
-  /** A CSS color as set, or the gradient. */
-  fill: string | NshCanvasGradient
-  stroke: string | NshCanvasGradient
+  /** A CSS color as set, a gradient or a pattern. */
+  fill: Paint
+  stroke: Paint
   /** The stops revision of `fill` and `stroke` last sent to the canvas (when they are gradients). */
   fillSent: number
   strokeSent: number
@@ -330,15 +359,19 @@ export class NshCanvasRenderingContext2D {
 
   // --- Paints --------------------------------------------------------------------------------------------------
 
-  /** The fill as set: a CSS color, or the gradient; what is neither (`pixi.js` assigns `null` for a text with no fill) is ignored, the previous kept, as a canvas does. An invalid color is kept by the canvas's own rule (ignored there). */
-  get fillStyle(): string | NshCanvasGradient {
+  /** The fill as set: a CSS color, a gradient or a pattern; what is neither (`pixi.js` assigns `null` for a text with no fill) is ignored, the previous kept, as a canvas does. An invalid color is kept by the canvas's own rule (ignored there). */
+  get fillStyle(): Paint {
     return this.state.fill
   }
 
-  set fillStyle(paint: string | NshCanvasGradient | null | undefined) {
+  set fillStyle(paint: Paint | null | undefined) {
     if (paint instanceof NshCanvasGradient) {
       this.state.fill = paint
       this.sendFill()
+    }
+    else if (paint instanceof NshCanvasPattern) {
+      this.native.setFillPattern(paint.native)
+      this.state.fill = paint
     }
     else if (typeof paint === 'string') {
       this.native.setFillColor(paint)
@@ -347,14 +380,18 @@ export class NshCanvasRenderingContext2D {
   }
 
   /** The stroke, as `fillStyle` takes a paint. */
-  get strokeStyle(): string | NshCanvasGradient {
+  get strokeStyle(): Paint {
     return this.state.stroke
   }
 
-  set strokeStyle(paint: string | NshCanvasGradient | null | undefined) {
+  set strokeStyle(paint: Paint | null | undefined) {
     if (paint instanceof NshCanvasGradient) {
       this.state.stroke = paint
       this.sendStroke()
+    }
+    else if (paint instanceof NshCanvasPattern) {
+      this.native.setStrokePattern(paint.native)
+      this.state.stroke = paint
     }
     else if (typeof paint === 'string') {
       this.native.setStrokeColor(paint)
@@ -691,6 +728,68 @@ export class NshCanvasRenderingContext2D {
     }
   }
 
+  /** Creates blank `ImageData` of `sw` × `sh` pixels (or, given an `ImageData`, of its size), transparent black. */
+  createImageData(sw: number, sh: number | NshImageData): NshImageData {
+    const width = whole(typeof sh === 'number'
+      ? sw
+      : sh.width)
+    const height = whole(typeof sh === 'number'
+      ? sh
+      : sh.height)
+    if (width <= 0 || height <= 0)
+      throw new RangeError(`createImageData: ${width} × ${height} has no pixels`)
+    return {
+      data: new Uint8ClampedArray(width * height * 4),
+      width,
+      height,
+      colorSpace: 'srgb',
+    }
+  }
+
+  /**
+   * Writes pixels of an `ImageData` into the canvas at device pixel `(dx, dy)`,
+   * without the transform, shadow or compositing; the optional dirty rectangle
+   * selects a sub-rectangle of the image. What falls outside the canvas is
+   * clipped.
+   */
+  putImageData(image: NshImageData, dx: number, dy: number, dirtyX = 0, dirtyY = 0, dirtyWidth?: number, dirtyHeight?: number): void {
+    const data = image.data
+    const imageWidth = whole(image.width)
+    const imageHeight = whole(image.height)
+    if (data === undefined || imageWidth <= 0 || imageHeight <= 0)
+      return
+    let left = whole(dirtyX)
+    let top = whole(dirtyY)
+    let width = dirtyWidth === undefined
+      ? imageWidth - left
+      : whole(dirtyWidth)
+    let height = dirtyHeight === undefined
+      ? imageHeight - top
+      : whole(dirtyHeight)
+    if (width < 0) {
+      left += width
+      width = -width
+    }
+    if (height < 0) {
+      top += height
+      height = -height
+    }
+    const x0 = Math.max(left, 0)
+    const y0 = Math.max(top, 0)
+    const x1 = Math.min(left + width, imageWidth)
+    const y1 = Math.min(top + height, imageHeight)
+    if (x0 >= x1 || y0 >= y1)
+      return
+    const regionWidth = x1 - x0
+    const regionHeight = y1 - y0
+    const region = new Uint8Array(regionWidth * regionHeight * 4)
+    for (let y = 0; y < regionHeight; y++) {
+      const from = ((y0 + y) * imageWidth + x0) * 4
+      region.set(data.subarray(from, from + regionWidth * 4), y * regionWidth * 4)
+    }
+    this.native.putImageData(dx + x0, dy + y0, regionWidth, regionHeight, region)
+  }
+
   /**
    * Draws a source image into the canvas: `(source, dx, dy)`,
    * `(source, dx, dy, dw, dh)` or
@@ -702,15 +801,27 @@ export class NshCanvasRenderingContext2D {
   drawImage(source: unknown, ...args: number[]): void {
     let nativeCanvas: NativeCanvas2D | undefined
     let bitmap: NativeImageBitmap | undefined
+    let createdBitmap: NativeImageBitmap | undefined
     let sourceWidth: number
     let sourceHeight: number
     if (isVirtualCanvas(source)) {
-      nativeCanvas = source.nativeCanvas2D ?? source.getContext('2d')?.native
+      nativeCanvas = source.nativeCanvas2D
       if (nativeCanvas === undefined) {
-        throw new TypeError('CanvasRenderingContext2D.drawImage: the VirtualCanvas has no 2D context to copy from')
+        // A WebGPU-backed canvas (PixiJS's `extract` copies a texture into one
+        // and draws it into a 2D canvas): its pixels are read back from the
+        // surface and drawn as a straight-RGBA bitmap.
+        const pixels = source.readPixels()
+        if (pixels === undefined || pixels.width === 0 || pixels.height === 0) {
+          throw new TypeError('CanvasRenderingContext2D.drawImage: the VirtualCanvas has no 2D or WebGPU pixels to copy from')
+        }
+        bitmap = createdBitmap = NativeImageBitmap.fromRgba(pixels.width, pixels.height, pixels.data)
+        sourceWidth = pixels.width
+        sourceHeight = pixels.height
       }
-      sourceWidth = nativeCanvas.width
-      sourceHeight = nativeCanvas.height
+      else {
+        sourceWidth = nativeCanvas.width
+        sourceHeight = nativeCanvas.height
+      }
     }
     else {
       bitmap = bitmapOf(source)
@@ -754,17 +865,73 @@ export class NshCanvasRenderingContext2D {
       dh = sourceHeight
     }
     this.sync()
-    if (nativeCanvas === this.native)
-      this.native.drawSelf(sx, sy, sw, sh, dx, dy, dw, dh)
-    else if (nativeCanvas !== undefined)
-      this.native.drawCanvas2d(nativeCanvas, sx, sy, sw, sh, dx, dy, dw, dh)
-    else
-      this.native.drawImageBitmap(bitmap!, sx, sy, sw, sh, dx, dy, dw, dh)
+    try {
+      if (nativeCanvas === this.native)
+        this.native.drawSelf(sx, sy, sw, sh, dx, dy, dw, dh)
+      else if (nativeCanvas !== undefined)
+        this.native.drawCanvas2d(nativeCanvas, sx, sy, sw, sh, dx, dy, dw, dh)
+      else
+        this.native.drawImageBitmap(bitmap!, sx, sy, sw, sh, dx, dy, dw, dh)
+    }
+    finally {
+      createdBitmap?.close()
+    }
   }
 
-  /** Not on native: there is no pattern to fill with (so a `FillPattern` text fill is not supported). */
-  createPattern(): null {
-    throw new Error('nsh-pixijs: CanvasRenderingContext2D.createPattern is not available on native (the canvas fills with colors and gradients); a Text filled with a FillPattern has no support')
+  /**
+   * `createPattern(image, repetition)`: a pattern of a `VirtualCanvas`, an
+   * `ImageBitmap` (decoded pixels), or an `ImageData`, tiled as `repeat`,
+   * `repeat-x`, `repeat-y` or `no-repeat`; `null` for another repetition.
+   */
+  createPattern(image?: unknown, repetition?: string | null): NshCanvasPattern | null {
+    const repeat = repetition === null || repetition === undefined
+      ? 'repeat'
+      : String(repetition)
+    if (repeat !== 'repeat' && repeat !== 'repeat-x' && repeat !== 'repeat-y' && repeat !== 'no-repeat')
+      return null
+    let native: NativeCanvasPattern
+    if (isVirtualCanvas(image)) {
+      const nativeCanvas = image.nativeCanvas2D
+      if (nativeCanvas !== undefined) {
+        native = NativeCanvasPattern.fromCanvas2d(nativeCanvas, repeat)
+      }
+      else {
+        const pixels = image.readPixels()
+        if (pixels === undefined || pixels.width === 0 || pixels.height === 0)
+          throw new TypeError('CanvasRenderingContext2D.createPattern: the VirtualCanvas has no 2D or WebGPU pixels')
+        const bitmap = NativeImageBitmap.fromRgba(pixels.width, pixels.height, pixels.data)
+        try {
+          native = new NativeCanvasPattern(bitmap, repeat)
+        }
+        finally {
+          bitmap.close()
+        }
+      }
+    }
+    else {
+      const bitmap = bitmapOf(image)
+      if (bitmap !== undefined) {
+        native = new NativeCanvasPattern(bitmap, repeat)
+      }
+      else {
+        const data = (image as { data?: unknown } | null)?.data
+        const width = (image as { width?: unknown } | null)?.width
+        const height = (image as { height?: unknown } | null)?.height
+        if (data instanceof Uint8ClampedArray && typeof width === 'number' && typeof height === 'number' && width > 0 && height > 0) {
+          const bitmap = NativeImageBitmap.fromRgba(width, height, new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+          try {
+            native = new NativeCanvasPattern(bitmap, repeat)
+          }
+          finally {
+            bitmap.close()
+          }
+        }
+        else {
+          throw new TypeError(`CanvasRenderingContext2D.createPattern: the image is a VirtualCanvas, an ImageBitmap or an ImageData, not ${describeSource(image)}`)
+        }
+      }
+    }
+    return new NshCanvasPattern(native)
   }
 }
 

@@ -25,7 +25,7 @@ path = "ext/nsh-pixijs/src/lib.rs"
 
 [dependencies]
 # The NSH this nshm builds with. `nsh add` checks it against the running `nsh`.
-nsh-core = "0.11"
+nsh-core = { version = "0.11", features = [ "svg" ] }
 # GPU views: `GpuRenderer` (the render thread's side of a surface) and its
 # `wgpu` (30), which `nsh_gpu::wgpu` re-exports. 0.11.0 pins `nsh-core =0.11.0`,
 # which the playground's workspace pins too; the root resolves to the same.

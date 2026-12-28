@@ -29,7 +29,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    sync::{LazyLock, Mutex, MutexGuard},
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
 };
 
 use cosmic_text::{
@@ -437,9 +437,111 @@ struct StopDesc {
     color: String,
 }
 
-/// `fillStyle` or `strokeStyle`: a color, or a gradient in user space (the
-/// current transform maps it when drawing, as a canvas does).
-#[derive(Clone, Debug, PartialEq)]
+/// How a CanvasPattern repeats: both axes, one, or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PatternRepeat {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
+impl PatternRepeat {
+    fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "repeat" => Ok(PatternRepeat::Repeat),
+            "repeat-x" => Ok(PatternRepeat::RepeatX),
+            "repeat-y" => Ok(PatternRepeat::RepeatY),
+            "no-repeat" => Ok(PatternRepeat::NoRepeat),
+            _ => Err(format!(
+                "createPattern: the repetition is repeat, repeat-x, repeat-y or no-repeat, not {name:?}"
+            )),
+        }
+    }
+}
+
+/// A pattern's pixels (premultiplied RGBA), how it repeats and the transform
+/// `setTransform` gave it, shared by the pattern object and any paint using it
+/// (the transform stays live on the paint, as a browser's CanvasPattern does).
+#[derive(Debug)]
+struct PatternData {
+    pixmap: Pixmap,
+    repetition: PatternRepeat,
+    transform: Mutex<Transform>,
+}
+
+/// A `CanvasPattern` (`createPattern`): a texture's pixels tiled as a paint.
+#[class]
+pub struct NativeCanvasPattern {
+    data: Arc<PatternData>,
+}
+
+#[class]
+impl NativeCanvasPattern {
+    /// A pattern of decoded image `bitmap`'s pixels, repeated as `repeating`
+    /// says (`repeat`, `repeat-x`, `repeat-y` or `no-repeat`).
+    pub fn new(bitmap: &NativeImageBitmap, repetition: String) -> Result<Self, String> {
+        let repetition = PatternRepeat::parse(&repetition)?;
+        let image = bitmap.pixels()?;
+        let mut data = Vec::with_capacity(image.as_raw().len());
+        for px in image.as_raw().as_chunks::<4>().0 {
+            let [r, g, b, a] = *px;
+            data.extend_from_slice(&[at_alpha(r, a), at_alpha(g, a), at_alpha(b, a), a]);
+        }
+        let size = IntSize::from_wh(image.width(), image.height())
+            .ok_or_else(|| "createPattern: the image is empty".to_owned())?;
+        let pixmap = Pixmap::from_vec(data, size)
+            .ok_or_else(|| "createPattern: the image's pixels are not a pixmap".to_owned())?;
+        Ok(Self {
+            data: Arc::new(PatternData {
+                pixmap,
+                repetition,
+                transform: Mutex::new(Transform::identity()),
+            }),
+        })
+    }
+
+    /// A pattern of another canvas's pixels as they are now (a snapshot, as
+    /// a browser's `createPattern(canvas, ...)` takes).
+    pub fn from_canvas_2d(canvas: &NativeCanvas2D, repetition: String) -> Result<Self, String> {
+        let repetition = PatternRepeat::parse(&repetition)?;
+        let pixmap = canvas
+            .pixmap
+            .clone()
+            .ok_or_else(|| "createPattern: the canvas has no pixels".to_owned())?;
+        Ok(Self {
+            data: Arc::new(PatternData {
+                pixmap,
+                repetition,
+                transform: Mutex::new(Transform::identity()),
+            }),
+        })
+    }
+
+    /// `CanvasPattern.setTransform(a, b, c, d, e, f)`: maps the pattern's
+    /// pixels into user space, as a canvas's does. A non-finite matrix is ignored.
+    pub fn set_transform(&self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+        if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+            finite(a),
+            finite(b),
+            finite(c),
+            finite(d),
+            finite(e),
+            finite(f),
+        ) {
+            *self
+                .data
+                .transform
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Transform::from_row(a, b, c, d, e, f);
+        }
+    }
+}
+
+/// `fillStyle` or `strokeStyle`: a color, a gradient, or a pattern in user
+/// space (the current transform maps it when drawing, as a canvas does).
+#[derive(Clone, Debug)]
 enum PaintStyle {
     Solid(Rgba),
     Linear {
@@ -454,6 +556,51 @@ enum PaintStyle {
         r1: f32,
         stops: Vec<Stop>,
     },
+    Pattern(Arc<PatternData>),
+}
+
+impl PartialEq for PaintStyle {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (PaintStyle::Solid(a), PaintStyle::Solid(b)) => a == b,
+            (
+                PaintStyle::Linear {
+                    start: a_start,
+                    end: a_end,
+                    stops: a_stops,
+                },
+                PaintStyle::Linear {
+                    start: b_start,
+                    end: b_end,
+                    stops: b_stops,
+                },
+            ) => a_start == b_start && a_end == b_end && a_stops == b_stops,
+            (
+                PaintStyle::Radial {
+                    start: a_start,
+                    r0: a_r0,
+                    end: a_end,
+                    r1: a_r1,
+                    stops: a_stops,
+                },
+                PaintStyle::Radial {
+                    start: b_start,
+                    r0: b_r0,
+                    end: b_end,
+                    r1: b_r1,
+                    stops: b_stops,
+                },
+            ) => {
+                a_start == b_start
+                    && a_r0 == b_r0
+                    && a_end == b_end
+                    && a_r1 == b_r1
+                    && a_stops == b_stops
+            }
+            (PaintStyle::Pattern(a), PaintStyle::Pattern(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
 }
 
 impl PaintStyle {
@@ -540,9 +687,10 @@ impl PaintStyle {
 
     /// As a `tiny-skia` paint, in user space; a degenerate gradient (a
     /// linear one from a point to itself, a radial one of one point) paints
-    /// nothing, as a canvas's does.
-    fn paint(&self) -> Paint<'static> {
-        let shader = match self {
+    /// nothing, as a canvas's does. A pattern borrows its pixels for the
+    /// paint's lifetime (the data is immutable; only its transform changes).
+    fn paint<'a>(&'a self) -> Paint<'a> {
+        let shader: Shader<'a> = match self {
             PaintStyle::Solid(rgba) => Shader::SolidColor(color(*rgba)),
             PaintStyle::Linear { start, end, stops } if *start != *end => {
                 linear_shader(*start, *end, stops).unwrap_or_else(transparent)
@@ -555,6 +703,25 @@ impl PaintStyle {
                 stops,
             } if !(*start == *end && *r0 == *r1) => {
                 radial_shader(*start, *r0, *end, *r1, stops).unwrap_or_else(transparent)
+            }
+            PaintStyle::Pattern(data) => {
+                let transform = *data
+                    .transform
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let spread = match data.repetition {
+                    PatternRepeat::NoRepeat => SpreadMode::Pad,
+                    PatternRepeat::Repeat | PatternRepeat::RepeatX | PatternRepeat::RepeatY => {
+                        SpreadMode::Repeat
+                    }
+                };
+                Pattern::new(
+                    data.pixmap.as_ref(),
+                    spread,
+                    FilterQuality::Bilinear,
+                    1.0,
+                    transform,
+                )
             }
             // A degenerate gradient paints nothing, whatever its stops.
             _ => transparent(),
@@ -614,6 +781,53 @@ impl PaintStyle {
                 };
                 sample_stops(stops, t.clamp(0.0, 1.0))
             }
+            PaintStyle::Pattern(data) => {
+                let width = data.pixmap.width() as i32;
+                let height = data.pixmap.height() as i32;
+                if width == 0 || height == 0 {
+                    return Color::TRANSPARENT;
+                }
+                let transform = *data
+                    .transform
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(inverse) = transform.invert() else {
+                    return Color::TRANSPARENT;
+                };
+                let point = Point::from_xy(x, y);
+                let mut mapped = point;
+                inverse.map_point(&mut mapped);
+                let wrap = |value: f32, size: i32| -> Option<u32> {
+                    let whole = value.floor() as i32;
+                    let wrapped = match data.repetition {
+                        PatternRepeat::NoRepeat => {
+                            if whole < 0 || whole >= size {
+                                return None;
+                            }
+                            whole
+                        }
+                        PatternRepeat::RepeatX | PatternRepeat::RepeatY if size <= 0 => {
+                            return None;
+                        }
+                        _ => whole.rem_euclid(size),
+                    };
+                    Some(wrapped as u32)
+                };
+                let (Some(px), Some(py)) = (wrap(mapped.x, width), wrap(mapped.y, height)) else {
+                    return Color::TRANSPARENT;
+                };
+                let raw = &data.pixmap.data()[((py as usize) * width as usize + px as usize) * 4..];
+                let [r, g, b, a] = [raw[0], raw[1], raw[2], raw[3]];
+                let straight = |channel: u8| -> u8 {
+                    if a == 0 {
+                        0
+                    } else {
+                        ((u32::from(channel) * 255 + u32::from(a) / 2) / u32::from(a)).min(255)
+                            as u8
+                    }
+                };
+                Color::from_rgba8(straight(r), straight(g), straight(b), a)
+            }
         }
     }
 
@@ -631,6 +845,7 @@ impl PaintStyle {
                 r1,
                 stops,
             } => (start == end && r0 == r1) || clear(stops),
+            PaintStyle::Pattern(data) => data.pixmap.width() == 0 || data.pixmap.height() == 0,
         }
     }
 }
@@ -1650,6 +1865,17 @@ impl NativeCanvas2D {
         Ok(())
     }
 
+    /// `fillStyle` as a pattern (`createPattern`): its pixels tiled as the
+    /// pattern says, with the pattern's transform.
+    pub fn set_fill_pattern(&mut self, pattern: &NativeCanvasPattern) {
+        self.state.fill = PaintStyle::Pattern(Arc::clone(&pattern.data));
+    }
+
+    /// `strokeStyle` as a pattern (as `setFillPattern` takes one).
+    pub fn set_stroke_pattern(&mut self, pattern: &NativeCanvasPattern) {
+        self.state.stroke = PaintStyle::Pattern(Arc::clone(&pattern.data));
+    }
+
     /// `lineWidth` for `strokeText`: positive, else ignored (the default
     /// is 1).
     pub fn set_line_width(&mut self, width: f64) {
@@ -1955,6 +2181,51 @@ impl NativeCanvas2D {
     /// with no outline, a color emoji, is not stroked.)
     pub fn stroke_text(&mut self, text: String, x: f64, y: f64) {
         self.draw_text(&text, x, y, true);
+    }
+
+    /// Writes `data` (straight RGBA8, `width` × `height`) at device pixel
+    /// `(x, y)` as `putImageData`: the pixels replace the canvas's, with no
+    /// transform, shadow, compositing or clipping by the current path; what
+    /// falls outside the canvas is clipped (an empty or non-finite write does
+    /// nothing). Canvas pixels are premultiplied, so each straight pixel is
+    /// premultiplied into it.
+    pub fn put_image_data(&mut self, x: f64, y: f64, width: u32, height: u32, data: Vec<u8>) {
+        let (Some(x), Some(y)) = (finite(x), finite(y)) else {
+            return;
+        };
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if width == 0 || height == 0 || expected != Some(data.len()) {
+            return;
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let ox = x.trunc() as i64;
+        let oy = y.trunc() as i64;
+        let canvas_w = i64::from(pixmap.width());
+        let canvas_h = i64::from(pixmap.height());
+        let x0 = ox.max(0);
+        let y0 = oy.max(0);
+        let x1 = (ox + i64::from(width)).min(canvas_w);
+        let y1 = (oy + i64::from(height)).min(canvas_h);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let stride = pixmap.width() as usize;
+        let pixels = pixmap.data_mut();
+        for dest_y in y0..y1 {
+            for dest_x in x0..x1 {
+                let src = (((dest_y - oy) as usize) * width as usize + (dest_x - ox) as usize) * 4;
+                let dst = ((dest_y as usize) * stride + dest_x as usize) * 4;
+                let [r, g, b, a] = [data[src], data[src + 1], data[src + 2], data[src + 3]];
+                pixels[dst] = at_alpha(r, a);
+                pixels[dst + 1] = at_alpha(g, a);
+                pixels[dst + 2] = at_alpha(b, a);
+                pixels[dst + 3] = a;
+            }
+        }
     }
 
     /// The pixels as straight (unpremultiplied) RGBA8, rows from the top:
@@ -3964,5 +4235,90 @@ mod tests {
                 .iter()
                 .all(|px| *px == [0, 0, 0, 0])
         );
+    }
+
+    /// `putImageData` replaces device pixels with straight RGBA (premultiplied
+    /// into the canvas), ignores the transform and clips to the canvas; a
+    /// mismatched byte count is ignored.
+    #[test]
+    fn put_image_data_replaces_pixels_and_clips() {
+        let mut canvas = NativeCanvas2D::new(4, 4);
+        canvas.set_fill_color("lime".to_owned());
+        canvas.fill_rect(0.0, 0.0, 4.0, 4.0);
+        // Half-transparent red, unmultiplied as `ImageData` holds it.
+        canvas.put_image_data(1.0, 1.0, 2, 2, [255u8, 0, 0, 128].repeat(4));
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 4, 0, 0), [0, 255, 0, 255]);
+        assert_eq!(pixel(&rgba, 4, 1, 1), [255, 0, 0, 128]);
+        assert_eq!(pixel(&rgba, 4, 2, 2), [255, 0, 0, 128]);
+        assert_eq!(pixel(&rgba, 4, 3, 3), [0, 255, 0, 255]);
+
+        // The transform does not move `putImageData`, and pixels outside the
+        // canvas are clipped while the rest lands.
+        canvas.scale(4.0, 4.0);
+        canvas.put_image_data(-1.0, -1.0, 2, 2, [0u8, 0, 255, 255].repeat(4));
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 4, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(
+            pixel(&rgba, 4, 1, 1),
+            [255, 0, 0, 128],
+            "the original at (1, 1) stays"
+        );
+
+        // A byte count that is not width × height × 4 is ignored.
+        canvas.put_image_data(0.0, 0.0, 2, 2, vec![255, 255, 255, 255]);
+        assert_eq!(pixel(&canvas.rgba(), 4, 0, 0), [0, 0, 255, 255]);
+    }
+
+    /// Patterns tile a bitmap's or a canvas's premultiplied pixels as a fill
+    /// and a stroke; `setTransform` moves the pattern in user space.
+    #[test]
+    fn patterns_tile_pixels_and_follow_set_transform() {
+        let red = NativeImageBitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).expect("a bitmap");
+        let pattern = NativeCanvasPattern::new(&red, "repeat".to_owned()).expect("a pattern");
+        let mut canvas = NativeCanvas2D::new(4, 4);
+        canvas.set_fill_pattern(&pattern);
+        canvas.fill_rect(0.0, 0.0, 4.0, 4.0);
+        let rgba = canvas.rgba();
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(pixel(&rgba, 4, x, y), [255, 0, 0, 255], "({x}, {y})");
+            }
+        }
+
+        // A pattern of another canvas (green) strokes a rect; its pixels are
+        // a snapshot of the canvas at `createPattern`.
+        let mut source = NativeCanvas2D::new(2, 2);
+        source.set_fill_color("#00ff00".to_owned());
+        source.fill_rect(0.0, 0.0, 2.0, 2.0);
+        let green = NativeCanvasPattern::from_canvas_2d(&source, "repeat".to_owned())
+            .expect("a canvas pattern");
+        let mut stroked = NativeCanvas2D::new(8, 8);
+        stroked.set_stroke_pattern(&green);
+        stroked.set_line_width(2.0);
+        stroked.stroke_rect(1.0, 1.0, 6.0, 6.0);
+        assert_eq!(pixel(&stroked.rgba(), 8, 4, 1), [0, 255, 0, 255]);
+
+        // The transform shifts the pattern: a 4 × 4 tile with red on its left
+        // half and transparent on its right, translated 2 pixels right, puts
+        // the red columns at x = 2..4 and leaves x = 0..2 transparent.
+        // (A 4 × 4 straight bitmap: red on columns 0 and 1, transparent at 2 and 3.)
+        let mut data = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..2 {
+                let at = (y * 4 + x) * 4;
+                data[at..at + 4].copy_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+        let mut tile = NativeImageBitmap::from_rgba(4, 4, data).expect("a tile");
+        let shifted = NativeCanvasPattern::new(&tile, "repeat".to_owned()).expect("a pattern");
+        tile.close();
+        shifted.set_transform(1.0, 0.0, 0.0, 1.0, 2.0, 0.0);
+        let mut moved = NativeCanvas2D::new(4, 4);
+        moved.set_fill_pattern(&shifted);
+        moved.fill_rect(0.0, 0.0, 4.0, 4.0);
+        let rgba = moved.rgba();
+        assert_eq!(pixel(&rgba, 4, 0, 0)[3], 0, "left of the shifted tile");
+        assert_eq!(pixel(&rgba, 4, 3, 0), [255, 0, 0, 255], "inside it");
     }
 }

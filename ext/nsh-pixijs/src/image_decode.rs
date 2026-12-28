@@ -8,12 +8,18 @@
 //! as `copyExternalImageToTexture` promises, and orders the bytes for an
 //! `rgba8unorm` or `bgra8unorm` destination.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU32, Ordering},
+use std::{
+    io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
-use image::RgbaImage;
+use image::{
+    ExtendedColorType, ImageEncoder, RgbaImage,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use nsh_core::prelude::*;
 
 /// The next image's id: one counter for every way of making one.
@@ -28,11 +34,20 @@ pub struct NativeImageBitmap {
 
 #[class]
 impl NativeImageBitmap {
-    /// The image of encoded `bytes` (PNG, JPEG or WebP), decoded.
+    /// The image of encoded `bytes` (PNG, JPEG, WebP or SVG), decoded.
+    /// SVGs are rasterized at their intrinsic size with `resvg` (`nsh-core`'s
+    /// `svg` feature) and their premultiplied pixels turned back to straight
+    /// RGBA, as every other decoded image here holds them.
     pub fn new(bytes: Vec<u8>) -> Result<Self, String> {
-        let image = image::load_from_memory(&bytes)
-            .map_err(|e| format!("the image is not a PNG, JPEG or WebP, or is broken: {e}"))?
-            .into_rgba8();
+        let image = if nsh_core::svg::sniff(&bytes) {
+            svg_image(&bytes)?
+        } else {
+            image::load_from_memory(&bytes)
+                .map_err(|e| {
+                    format!("the image is not a PNG, JPEG, WebP or SVG, or is broken: {e}")
+                })?
+                .into_rgba8()
+        };
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         Ok(NativeImageBitmap {
             id,
@@ -104,6 +119,49 @@ impl NativeImageBitmap {
     pub fn close(&mut self) {
         self.image = None;
     }
+
+    /// The pixels as a PNG file (RGBA8): what `VirtualCanvas.toDataURL` puts
+    /// in its `data:` URL. Throws once closed.
+    pub fn to_png(&self) -> Result<Vec<u8>, String> {
+        let image = self.pixels()?;
+        let mut bytes = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut Cursor::new(&mut bytes),
+            CompressionType::Fast,
+            FilterType::Adaptive,
+        )
+        .write_image(
+            image.as_raw(),
+            image.width(),
+            image.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("the image could not be encoded as PNG: {e}"))?;
+        Ok(bytes)
+    }
+}
+
+/// An SVG document rasterized at its intrinsic size (a point a pixel), in
+/// straight RGBA: `resvg` draws premultiplied pixels, which are divided by
+/// their alpha here, as `NativeImageBitmap` holds decoded images.
+fn svg_image(bytes: &[u8]) -> Result<RgbaImage, String> {
+    let raster = nsh_core::svg::rasterize_scaled(bytes, 1.0)
+        .map_err(|e| format!("the SVG could not be rasterized: {e}"))?;
+    if raster.width == 0 || raster.height == 0 {
+        return Err("the SVG is empty".to_owned());
+    }
+    let mut rgba = Vec::with_capacity(raster.pixels.len());
+    for px in raster.pixels.as_chunks::<4>().0 {
+        let [r, g, b, a] = *px;
+        rgba.extend_from_slice(&[
+            unpremultiply(r, a),
+            unpremultiply(g, a),
+            unpremultiply(b, a),
+            a,
+        ]);
+    }
+    RgbaImage::from_raw(raster.width, raster.height, rgba)
+        .ok_or_else(|| "the rasterized SVG has the wrong byte count".to_owned())
 }
 
 impl NativeImageBitmap {
@@ -286,6 +344,36 @@ mod tests {
         let bitmap = NativeImageBitmap::new(bytes).expect("the WebP decodes");
         assert_eq!((bitmap.width(), bitmap.height()), (2, 2));
         assert_eq!(bitmap.rgba().expect("the pixels"), original);
+    }
+
+    /// An SVG decodes (rasterized at its intrinsic size by `nsh-core`'s
+    /// `resvg`) to straight RGBA of its reported size: a full red rect is exact.
+    #[test]
+    fn an_svg_decodes_to_its_size_and_pixels() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="3"><rect width="4" height="3" fill="#ff0000"/></svg>"##;
+        let bitmap = NativeImageBitmap::new(svg.as_bytes().to_vec()).expect("the SVG decodes");
+        assert_eq!((bitmap.width(), bitmap.height()), (4, 3));
+        let pixels = bitmap.rgba().expect("the pixels");
+        assert_eq!(pixels.len(), 4 * 3 * 4);
+        for pixel in pixels.as_chunks::<4>().0 {
+            assert_eq!(pixel, &[255, 0, 0, 255]);
+        }
+    }
+
+    /// `toPng` writes a PNG that decodes back to the same pixels (what
+    /// `VirtualCanvas.toDataURL` encodes).
+    #[test]
+    fn to_png_round_trips() {
+        let original = sample_rgba();
+        let bitmap =
+            NativeImageBitmap::from_rgba(2, 2, original.as_raw().clone()).expect("a bitmap");
+        let png = bitmap.to_png().expect("encodes");
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        let decoded = NativeImageBitmap::new(png).expect("the PNG decodes");
+        assert_eq!(
+            decoded.rgba().expect("the pixels"),
+            original.as_raw().clone()
+        );
     }
 
     /// Garbage bytes are refused with a message naming the formats tried.

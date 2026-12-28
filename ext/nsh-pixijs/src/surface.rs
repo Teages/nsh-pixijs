@@ -120,27 +120,48 @@ mod headless {
                     .await
                     .map_err(|error| format!("no GPU adapter for a headless surface, neither a default one nor a fallback one: {error}"))?,
             };
+            // wgpu reports its experimental features in `adapter.features()`
+            // too, and refuses a device that asks for them unless the instance
+            // enabled them. Asking for everything else keeps the
+            // compression and format features; leaving them in used to make
+            // the primary request fail and silently open a featureless device.
+            let features = adapter
+                .features()
+                .difference(wgpu::Features::all_experimental_mask());
             let descriptor = DeviceDescriptor {
                 label: Some("nsh-pixijs headless"),
-                required_features: adapter.features(),
+                required_features: features,
                 required_limits: adapter.limits(),
                 ..Default::default()
             };
             let (device, queue) = match adapter.request_device(&descriptor).await {
                 Ok(device) => device,
                 Err(error) => {
-                    let fallback = DeviceDescriptor {
+                    // Retry with the adapter's features but the spec's default
+                    // limits first (some drivers refuse their own limit set),
+                    // and only then with nothing asked for.
+                    let with_features = DeviceDescriptor {
                         label: Some("nsh-pixijs headless"),
+                        required_features: features,
                         ..Default::default()
                     };
-                    adapter
-                        .request_device(&fallback)
-                        .await
-                        .map_err(|fallback| {
-                            format!(
-                                "no device for a headless surface: not with the adapter's features and limits ({error}), nor with the defaults ({fallback})"
-                            )
-                        })?
+                    match adapter.request_device(&with_features).await {
+                        Ok(device) => device,
+                        Err(feature_error) => {
+                            let bare = DeviceDescriptor {
+                                label: Some("nsh-pixijs headless"),
+                                ..Default::default()
+                            };
+                            adapter
+                                .request_device(&bare)
+                                .await
+                                .map_err(|bare_error| {
+                                    format!(
+                                        "no device for a headless surface: not with the adapter's features and limits ({error}), nor with its features alone ({feature_error}), nor with the defaults ({bare_error})"
+                                    )
+                                })?
+                        }
+                    }
                 }
             };
             device.on_uncaptured_error(Arc::new(|error| {

@@ -110,7 +110,6 @@ async function runScene(entry: VisualScene, input: VisualRunInput): Promise<void
   TexturePool.clear()
   // Reset assets each time, as upstream does, with the asset server as the base of relative names.
   Assets.reset()
-  Assets.init({ basePath: `${SERVER}visual/assets/` }).catch((error: unknown) => console.error(error))
 
   const options = scene.options ?? {}
   const width = options.width ?? RENDERER_OPTIONS.width
@@ -126,6 +125,10 @@ async function runScene(entry: VisualScene, input: VisualRunInput): Promise<void
       width,
       height,
     })
+    // After the app published its device as `navigator.gpu`: PixiJS's format
+    // detection (compressed textures, video) asks the adapter for its features
+    // while `Assets.init` runs, and caches the answer for the whole run.
+    await Assets.init({ basePath: `${SERVER}visual/assets/` })
     const renderer = headless.app.renderer as unknown as Renderer
     const stage = new Container()
     const sceneContainer = new Container()

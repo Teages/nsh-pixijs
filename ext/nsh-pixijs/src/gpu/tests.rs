@@ -1476,6 +1476,10 @@ fn a_headless_surface_is_ready_at_once_and_reads_back_the_frames_presented_into_
     let mut device = WgpuDevice::new(&surface).expect("the surface's device");
     assert!(device.is_current());
     assert_eq!(device.preferred_format(), "rgba8unorm");
+    assert_eq!(
+        (device.presented_width(), device.presented_height()),
+        (0, 0)
+    );
     // Nothing was presented yet: there is no frame to read.
     let none = device
         .readback_rgba(None)
@@ -1502,6 +1506,8 @@ fn a_headless_surface_is_ready_at_once_and_reads_back_the_frames_presented_into_
         (surface.presented_width(), surface.presented_height()),
         (128, 128)
     );
+    assert_eq!(device.presented_width(), 128);
+    assert_eq!(device.presented_height(), 128);
 
     // Every pixel exactly: upright, the texture's quadrants, the clear
     // under the texel with no alpha; 128 × 128 × 4 bytes, no padding.
@@ -1710,4 +1716,407 @@ fn a_surface_shown_by_a_bgra_view_reads_back_as_rgba() {
             i / 4
         );
     }
+}
+
+#[test]
+fn textured_3d_volumes_write_render_by_depth_slice_and_copy_regionally() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("a scope");
+    let volume = device
+        .create_texture(
+            json!({
+                "size": { "width": 4, "height": 4, "depthOrArrayLayers": 4 },
+                "dimension": "3d",
+                "format": "rgba8unorm",
+                "usage": 0x13,
+                "label": "volume",
+            })
+            .to_string(),
+        )
+        .expect("a 3d texture");
+    // PixiJS's sampling view asks for `dimension: "3d"` with no array layer
+    // count: the layer count WebGPU resolves is 1, never the volume's depth.
+    let view = device
+        .create_texture_view(volume, Some(json!({ "dimension": "3d" }).to_string()))
+        .expect("a 3d view");
+    assert!(
+        device
+            .create_texture_view(
+                volume,
+                Some(json!({ "dimension": "3d", "arrayLayerCount": 1 }).to_string()),
+            )
+            .is_ok()
+    );
+    assert!(
+        device
+            .create_texture_view(
+                volume,
+                Some(json!({ "dimension": "3d", "arrayLayerCount": 4 }).to_string()),
+            )
+            .is_err(),
+        "the volume's layer count is invalid for a 3D view"
+    );
+
+    // Upload all four slices in one writeTexture: red, green, blue, yellow.
+    let mut data = Vec::new();
+    for colour in [
+        [255u8, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    ] {
+        for _ in 0..16 {
+            data.extend_from_slice(&colour);
+        }
+    }
+    device
+        .write_texture(
+            json!({ "texture": volume, "origin": [0, 0, 0] }).to_string(),
+            data,
+            json!({ "bytesPerRow": 16, "rowsPerImage": 4 }).to_string(),
+            json!({ "width": 4, "height": 4, "depthOrArrayLayers": 4 }).to_string(),
+        )
+        .expect("the volume uploads");
+
+    let probe = device
+        .create_texture(
+            json!({ "size": [4, 4], "format": "rgba8unorm", "usage": 0x03 }).to_string(),
+        )
+        .expect("a readback texture");
+    let copy = device
+        .finish_command_encoder(
+            json!([{
+                "op": "copyTextureToTexture",
+                "source": { "texture": volume, "origin": { "x": 0, "y": 0, "z": 2 } },
+                "destination": { "texture": probe, "origin": { "x": 0, "y": 0, "z": 0 } },
+                "copySize": { "width": 4, "height": 4, "depthOrArrayLayers": 1 },
+            }])
+            .to_string(),
+        )
+        .expect("a regional copy");
+    device.submit(vec![copy], false).expect("submitted");
+    assert_eq!(
+        Target::pixel(
+            &device
+                .readback_texture_rgba(probe, None)
+                .expect("read back"),
+            4,
+            1,
+            1
+        ),
+        [0, 0, 255, 255],
+        "slice 2 copied into the probe"
+    );
+
+    // Render a new colour into slice 3 through its depthSlice, as
+    // `render-to-3d-slice` does.
+    let render = device
+        .finish_command_encoder(
+            json!([{
+                "op": "beginRenderPass",
+                "label": "slice 3",
+                "colorAttachments": [{
+                    "viewId": view,
+                    "depthSlice": 3,
+                    "loadOp": "clear",
+                    "storeOp": "store",
+                    "clearValue": [1.0, 0.25, 0.0, 1.0],
+                }],
+                "ops": [],
+            }])
+            .to_string(),
+        )
+        .expect("the slice pass encodes");
+    device.submit(vec![render], false).expect("rendered");
+    let copy = device
+        .finish_command_encoder(
+            json!([{
+                "op": "copyTextureToTexture",
+                "source": { "texture": volume, "origin": { "x": 0, "y": 0, "z": 3 } },
+                "destination": { "texture": probe, "origin": { "x": 0, "y": 0, "z": 0 } },
+                "copySize": { "width": 4, "height": 4, "depthOrArrayLayers": 1 },
+            }])
+            .to_string(),
+        )
+        .expect("the slice copy encodes");
+    device.submit(vec![copy], false).expect("submitted");
+    assert_eq!(
+        Target::pixel(
+            &device
+                .readback_texture_rgba(probe, None)
+                .expect("read back"),
+            4,
+            2,
+            2
+        ),
+        [255, 64, 0, 255],
+        "slice 3 rendered"
+    );
+    assert_eq!(
+        device.pop_error_scope().expect("the scope"),
+        None,
+        "no validation error for 3D views, slice uploads or depth-slice passes"
+    );
+}
+
+#[test]
+fn a_read_only_depth_attachment_can_be_sampled_in_the_same_pass() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("a scope");
+    let color = device
+        .create_texture(
+            json!({ "size": [8, 8], "format": "rgba8unorm", "usage": 0x11 }).to_string(),
+        )
+        .expect("a colour target");
+    let depth = device
+        .create_texture(
+            json!({ "size": [8, 8], "format": "depth24plus", "usage": 0x14 }).to_string(),
+        )
+        .expect("a depth texture");
+    let color_view = device
+        .create_texture_view(color, None)
+        .expect("colour view");
+    let depth_view = device.create_texture_view(depth, None).expect("depth view");
+    let depth_aspect = device
+        .create_texture_view(depth, Some(json!({ "aspect": "depth-only" }).to_string()))
+        .expect("depth-only view");
+
+    let shader = device
+        .create_shader_module(
+            r#"
+@group(0) @binding(0) var depthTex: texture_depth_2d;
+struct Out { @builtin(position) pos: vec4<f32> };
+@vertex fn vs(@builtin(vertex_index) index: u32) -> Out {
+    var points = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: Out;
+    out.pos = vec4<f32>(points[index], 0.0, 1.0);
+    return out;
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    let d = textureLoad(depthTex, vec2<i32>(0, 0), 0);
+    return vec4<f32>(d, d, d, 1.0);
+}
+"#
+                .to_owned(),
+            Some("depth read".to_owned()),
+        )
+        .expect("a shader");
+    let layout = device
+        .create_bind_group_layout(
+            json!({
+                "entries": [{
+                    "binding": 0,
+                    "visibility": 2,
+                    "texture": { "sampleType": "depth", "viewDimension": "2d" },
+                }],
+            })
+            .to_string(),
+        )
+        .expect("a layout");
+    let pipeline_layout = device
+        .create_pipeline_layout(json!({ "bindGroupLayouts": [layout] }).to_string())
+        .expect("a pipeline layout");
+    let bind_group = device
+        .create_bind_group(
+            json!({
+                "layout": layout,
+                "entries": [{ "binding": 0, "resource": { "textureView": depth_aspect } }],
+            })
+            .to_string(),
+        )
+        .expect("a bind group");
+    let pipeline = device
+        .create_render_pipeline(
+            json!({
+                "label": "depth read",
+                "layout": pipeline_layout,
+                "vertex": { "module": shader, "entryPoint": "vs", "buffers": [] },
+                "fragment": {
+                    "module": shader,
+                    "entryPoint": "fs",
+                    "targets": [{ "format": "rgba8unorm", "writeMask": 15 }],
+                },
+                "primitive": { "topology": "triangle-list" },
+                "depthStencil": {
+                    "format": "depth24plus",
+                    "depthWriteEnabled": false,
+                    "depthCompare": "always",
+                },
+            })
+            .to_string(),
+        )
+        .expect("a pipeline");
+
+    let command = device
+        .finish_command_encoder(
+            json!([
+                {
+                    "op": "beginRenderPass",
+                    "label": "write depth",
+                    "colorAttachments": [{
+                        "viewId": color_view,
+                        "loadOp": "clear",
+                        "storeOp": "store",
+                        "clearValue": [0.0, 0.0, 0.0, 1.0],
+                    }],
+                    "depthStencilAttachment": {
+                        "viewId": depth_view,
+                        "depthLoadOp": "clear",
+                        "depthStoreOp": "store",
+                        "depthClearValue": 0.5,
+                    },
+                    "ops": [],
+                },
+                {
+                    "op": "beginRenderPass",
+                    "label": "read depth only",
+                    "colorAttachments": [{
+                        "viewId": color_view,
+                        "loadOp": "load",
+                        "storeOp": "store",
+                    }],
+                    "depthStencilAttachment": {
+                        "viewId": depth_view,
+                        "depthReadOnly": true,
+                    },
+                    "ops": [
+                        { "op": "setPipeline", "pipeline": pipeline },
+                        { "op": "setBindGroup", "index": 0, "bindGroup": bind_group },
+                        { "op": "draw", "vertexCount": 3 },
+                    ],
+                },
+            ])
+            .to_string(),
+        )
+        .expect("the two passes encode");
+    device.submit(vec![command], false).expect("submitted");
+    let probe = device
+        .create_texture(
+            json!({ "size": [8, 8], "format": "rgba8unorm", "usage": 0x03 }).to_string(),
+        )
+        .expect("a probe texture");
+    let copy = device
+        .finish_command_encoder(
+            json!([{
+                "op": "copyTextureToTexture",
+                "source": { "texture": color },
+                "destination": { "texture": probe },
+                "copySize": [8, 8, 1],
+            }])
+            .to_string(),
+        )
+        .expect("a copy");
+    device.submit(vec![copy], false).expect("copied");
+    let pixels = device
+        .readback_texture_rgba(probe, None)
+        .expect("read back");
+    let px = Target::pixel(&pixels, 8, 4, 4);
+    assert_eq!(px[3], 255);
+    assert_eq!(px[0], px[1]);
+    assert_eq!(px[1], px[2]);
+    assert!((120..=136).contains(&px[0]), "depth 0.5 read as {px:?}");
+    assert_eq!(
+        device.pop_error_scope().expect("the scope"),
+        None,
+        "sampling a depth attachment while it is attached read-only is valid"
+    );
+}
+
+#[test]
+fn compressed_textures_write_whole_blocks_at_every_mip_level() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    if !device
+        .device
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return;
+    }
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("a scope");
+    // 8 × 8 BC3 with four mips: mip 2 is 2 × 2 texels and mip 3 is 1 × 1,
+    // both physically one 4 × 4 block (what PixiJS's compressed uploader writes).
+    let texture = device
+        .create_texture(
+            json!({
+                "size": [8, 8],
+                "mipLevelCount": 4,
+                "format": "bc3-rgba-unorm",
+                "usage": 0x06,
+            })
+            .to_string(),
+        )
+        .expect("a compressed texture");
+    for level in [2, 3] {
+        device
+            .write_texture(
+                json!({ "texture": texture, "mipLevel": level }).to_string(),
+                vec![0x55; 16],
+                json!({ "bytesPerRow": 16 }).to_string(),
+                json!({ "width": 4, "height": 4, "depthOrArrayLayers": 1 }).to_string(),
+            )
+            .unwrap_or_else(|error| panic!("mip {level}: {error}"));
+    }
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": texture, "mipLevel": 2 }).to_string(),
+                vec![0; 64],
+                json!({ "bytesPerRow": 32 }).to_string(),
+                json!({ "width": 8, "height": 8, "depthOrArrayLayers": 1 }).to_string(),
+            )
+            .is_err(),
+        "8 × 8 blocks run past the 4 × 4 physical size of mip 2"
+    );
+    assert_eq!(
+        device.pop_error_scope().expect("the scope"),
+        None,
+        "no validation error writing compressed small mips"
+    );
+}
+
+#[test]
+fn a_canvas_texture_reads_back_bgra_as_rgba_and_needs_copy_src() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let texture = device
+        .create_texture(
+            json!({ "size": [2, 2], "format": "bgra8unorm", "usage": 0x03 }).to_string(),
+        )
+        .expect("a bgra texture");
+    // Premultiplied red at half, in BGRA bytes: B 0, G 0, R 128, A 128.
+    let pixels = [0u8, 0, 128, 128].repeat(4);
+    device
+        .write_texture(
+            json!({ "texture": texture }).to_string(),
+            pixels,
+            json!({ "bytesPerRow": 8, "rowsPerImage": 2 }).to_string(),
+            json!({ "width": 2, "height": 2 }).to_string(),
+        )
+        .expect("the write");
+    let raw = device
+        .readback_texture_rgba(texture, Some(false))
+        .expect("raw readback");
+    assert_eq!(Target::pixel(&raw, 2, 0, 0), [128, 0, 0, 128]);
+    let straight = device
+        .readback_texture_rgba(texture, None)
+        .expect("straight readback");
+    assert_eq!(Target::pixel(&straight, 2, 1, 1), [255, 0, 0, 128]);
+    let no_copy_src = device
+        .create_texture(
+            json!({ "size": [2, 2], "format": "rgba8unorm", "usage": 0x06 }).to_string(),
+        )
+        .expect("a sampled texture");
+    let error = device
+        .readback_texture_rgba(no_copy_src, None)
+        .expect_err("readback needs COPY_SRC");
+    assert!(error.contains("COPY_SRC"), "{error}");
 }

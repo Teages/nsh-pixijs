@@ -8,7 +8,7 @@
 // tests skip, as the probe's surface test does.
 
 import type { NshTextMetrics } from 'nsh-pixijs'
-import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, NshCanvasGradient, NshCanvasRenderingContext2D, registerFont, VirtualCanvas } from 'nsh-pixijs'
+import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, NshCanvasGradient, NshCanvasPattern, NshCanvasRenderingContext2D, registerFont, VirtualCanvas } from 'nsh-pixijs'
 import { NativeCanvas2D } from 'nsh-pixijs/native'
 import { beforeAll, expect, test } from 'nsh/test'
 import { BitmapFont, BitmapFontManager, BitmapText, CanvasTextGenerator, CanvasTextMetrics, DOMAdapter, FillGradient, Text, TextStyle } from 'pixi.js'
@@ -878,6 +878,83 @@ test('pixi.js Text with style.trim finds its ink through drawImage and strokeRec
   expect(trimmed.width).toBeGreaterThan(10)
   trimmed.destroy()
   CanvasTextGenerator.returnCanvasAndContext(canvasAndContext)
+})
+
+test('createPattern tiles a VirtualCanvas and an ImageBitmap, setTransform moves a tile, and putImageData writes straight pixels', async () => {
+  if (!native)
+    return
+  // A 2 × 1 solid red canvas pattern fills a whole rect exactly.
+  const source = canvasOf(2, 1)
+  source.context.fillStyle = '#ff0000'
+  source.context.fillRect(0, 0, 2, 1)
+  const filled = canvasOf(6, 4)
+  const pattern = filled.context.createPattern(source.canvas, 'repeat')
+  expect(pattern instanceof NshCanvasPattern).toBe(true)
+  expect(filled.context.createPattern(source.canvas, 'bogus')).toBeNull()
+  filled.context.fillStyle = pattern!
+  filled.context.fillRect(0, 0, 6, 4)
+  const filledPixels = filled.context.getImageData(0, 0, 6, 4)
+  expect(count(filledPixels, p => nearColor(p, [255, 0, 0]))).toBe(24)
+
+  // A 4 × 1 tile (blue left half, transparent right half) translated by 2:
+  // the blue columns land at x = 2..4, leaving x = 0 transparent.
+  const tile = canvasOf(4, 1)
+  tile.context.fillStyle = '#0000ff'
+  tile.context.fillRect(0, 0, 2, 1)
+  const shifted = canvasOf(4, 4)
+  const moved = shifted.context.createPattern(tile.canvas, 'repeat')!
+  moved.setTransform({ a: 1, b: 0, c: 0, d: 1, e: 2, f: 0 })
+  shifted.context.fillStyle = moved
+  shifted.context.fillRect(0, 0, 4, 4)
+  const shiftedPixels = shifted.context.getImageData(0, 0, 4, 4)
+  expect(pixelsOf(shiftedPixels, 0, 1, 1, 1)[0]![3]).toBe(0)
+  expect(nearColor(pixelsOf(shiftedPixels, 3, 1, 1, 1)[0]!, [0, 0, 255])).toBe(true)
+
+  // A pattern from a decoded ImageBitmap fills ink too.
+  const bitmap = await createImageBitmap(new Blob([
+    Uint8Array.from(atob(QUAD_PNG), c => c.charCodeAt(0)),
+  ]))
+  const bitmapPattern = filled.context.createPattern(bitmap, 'repeat')
+  expect(bitmapPattern instanceof NshCanvasPattern).toBe(true)
+  const bitmapCanvas = canvasOf(4, 4)
+  bitmapCanvas.context.fillStyle = bitmapPattern!
+  bitmapCanvas.context.fillRect(0, 0, 4, 4)
+  expect(count(bitmapCanvas.context.getImageData(0, 0, 4, 4), p => p[3]! > 128)).toBeGreaterThan(0)
+
+  // createImageData makes a blank straight-RGBA image; putImageData replaces
+  // device pixels with it (ignoring the transform) and clips outside pixels.
+  const target = canvasOf(4, 4)
+  target.context.fillStyle = '#00ff00'
+  target.context.fillRect(0, 0, 4, 4)
+  const image = target.context.createImageData(2, 2)
+  expect([image.width, image.height, image.data.length]).toEqual([2, 2, 16])
+  for (let i = 0; i < 4; i++)
+    image.data.set([255, 0, 0, 128], i * 4)
+  target.context.scale(4, 4)
+  target.context.putImageData(image, 1, 1)
+  const written = target.context.getImageData(0, 0, 4, 4)
+  expect(nearColor(pixelsOf(written, 0, 0, 1, 1)[0]!, [0, 255, 0])).toBe(true)
+  expect(pixelsOf(written, 1, 1, 1, 1)[0]).toEqual([255, 0, 0, 128])
+  expect(pixelsOf(written, 2, 2, 1, 1)[0]).toEqual([255, 0, 0, 128])
+  expect(nearColor(pixelsOf(written, 3, 3, 1, 1)[0]!, [0, 255, 0])).toBe(true)
+
+  // A dirty rectangle writes only that sub-rectangle, offset by the dirty origin.
+  const blue = target.context.createImageData(2, 2)
+  for (let i = 0; i < 16; i += 4)
+    blue.data.set([0, 0, 255, 255], i)
+  // (scale is still 4: putImageData ignores it.)
+  target.context.putImageData(blue, 0, 0, 1, 1, 1, 1)
+  const dirty = target.context.getImageData(0, 0, 4, 4)
+  expect(nearColor(pixelsOf(dirty, 1, 1, 1, 1)[0]!, [0, 0, 255])).toBe(true)
+  expect(pixelsOf(dirty, 0, 0, 1, 1)[0]).toEqual([0, 255, 0, 255])
+
+  // Clipping: a 2 × 2 image written at (-1, -1) lands only its bottom right texel at (0, 0).
+  const clipped = canvasOf(2, 2)
+  clipped.context.putImageData(blue, -1, -1)
+  const edge = clipped.context.getImageData(0, 0, 2, 2)
+  expect(nearColor(pixelsOf(edge, 0, 0, 1, 1)[0]!, [0, 0, 255])).toBe(true)
+  expect(pixelsOf(edge, 1, 0, 1, 1)[0]![3]).toBe(0)
+  expect(pixelsOf(edge, 0, 1, 1, 1)[0]![3]).toBe(0)
 })
 
 test('FontFace and registerFont take a family alias and quoted families, rejecting bytes that are no font', async () => {

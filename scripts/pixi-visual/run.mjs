@@ -235,15 +235,25 @@ function selectScenes(scenes, args) {
 function pixiExports() {
   const { exports } = JSON.parse(readFileSync(path.join(ROOT, 'node_modules/pixi.js/package.json'), 'utf8'))
 
-  return new Set(Object.keys(exports).filter(k => k.startsWith('./')).map(k => k.slice(1)))
+  return new Set(Object.keys(exports).filter(k => k.startsWith('./')).map(k => k.slice(2)))
 }
 
 /** What an upstream source specifier becomes in the generated module: `outputDir` is where the module lands, for the specifiers resolved relatively. */
 function rewriteSpecifier(spec, outputDir, exports) {
   if (spec.startsWith('~/')) {
     const inner = spec.slice(2)
-    if (inner.endsWith('/init') && exports.has(inner.slice(0, -5)))
-      return `pixi.js/${inner.slice(0, -5)}`
+    if (inner.endsWith('/init')) {
+      const base = inner.slice(0, -5)
+      // The package's optional init modules: upstream's directory `~/compressed-textures/astc/init`
+      // is the package export `pixi.js/astc`, and `~/advanced-blend-modes/init` is `pixi.js/advanced-blend-modes`.
+      for (const candidate of [
+        base,
+        base.replace(/^compressed-textures\//, ''),
+      ]) {
+        if (exports.has(candidate))
+          return `pixi.js/${candidate}`
+      }
+    }
 
     return 'pixi.js'
   }

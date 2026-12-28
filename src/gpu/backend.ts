@@ -37,6 +37,8 @@ export interface HostGpuDevice<Image = NativeImageBitmap, Canvas = NativeCanvas2
   acquireSurfaceTexture: () => string
   /** Makes the back buffer the frame the view shows next; `false` with nothing to present. */
   present: () => boolean
+  /** The pixels of a texture of the device, read back as RGBA (a WebGPU-backed canvas's own texture); `WgpuDevice` has it. */
+  readbackTextureRgba?: (textureId: number, unpremultiply?: boolean | null) => Uint8Array
 
   createBuffer: (size: number, usage: number, mappedAtCreation: boolean, label?: string | null) => number
   writeBuffer: (bufferId: number, offset: number, data: Uint8Array) => void

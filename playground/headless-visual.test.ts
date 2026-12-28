@@ -10,11 +10,11 @@
 // counts of ink where it does not (text, in the machine's fonts: DejaVu and
 // Noto on CI, Arial and PingFang on macOS).
 
-import type { HeadlessPixiApp } from 'nsh-pixijs'
+import type { HeadlessPixiApp, VirtualCanvas } from 'nsh-pixijs'
 import type { WebGPURenderer } from 'pixi.js'
 import { createHeadlessPixiApp, createImageBitmap } from 'nsh-pixijs'
 import { afterAll, expect, test } from 'nsh/test'
-import { autoDetectRenderer, BitmapFont, BitmapText, BlurFilter, ColorMatrixFilter, Container, FillGradient, Graphics, Mesh, MeshGeometry, Sprite, Text, Texture, TilingSprite } from 'pixi.js'
+import { autoDetectRenderer, BitmapFont, BitmapText, BlurFilter, CanvasSource, ColorMatrixFilter, Container, DOMAdapter, FillGradient, FillPattern, Graphics, Mesh, MeshGeometry, Sprite, Text, Texture, TilingSprite } from 'pixi.js'
 
 const SIZE = 128
 const BACKGROUND = 0x1099BB
@@ -543,21 +543,118 @@ test('the readback is straight RGBA by default, and the premultiplied buffer wit
 })
 
 test('a destroyed device is not handed out again: a renderer that hears the device is lost is not restored into it in a loop', async () => {
-  // Two renderers take the one device from `navigator.gpu`. Destroying the first application destroys it
-  // (`pixi.js` destroys a device it asked for), and the second renderer hears that and asks its adapter for a
-  // new one: it is refused at once, as handing it the destroyed one again ran into the engine's 2 s budget.
+  // A second renderer asks `navigator.gpu` for a device: it gets a proxy of its own over the same
+  // host, as in a browser. Destroying the first application destroys its device (`pixi.js` destroys
+  // a device it asked for); the adapter then refuses a new one at once instead of handing the
+  // destroyed one back in a restore loop, and the second renderer's own device stays usable.
   const { app, destroy } = await createHeadlessPixiApp()
   const other = await autoDetectRenderer({ preference: 'webgpu', width: 16, height: 16 }) as WebGPURenderer
   const device = (app.renderer as WebGPURenderer).gpu.device
-  expect(other.gpu.device).toBe(device)
+  const otherDevice = other.gpu.device
+  expect(otherDevice).not.toBe(device)
   destroy()
   await expect(device.lost).resolves.toMatchObject({ reason: 'destroyed' })
   const started = Date.now()
   await new Promise(resolve => setTimeout(resolve, 0))
   expect(Date.now() - started).toBeLessThan(1000)
   await expect(other.gpu.adapter.requestDevice()).rejects.toThrow(/destroyed/u)
-  expect(other.gpu.device).toBe(device)
+  expect(other.gpu.device).toBe(otherDevice)
   other.destroy()
+})
+
+test('Texture.from takes a VirtualCanvas as CanvasSource, and extract reads WebGPU canvases back', async () => {
+  const { app, renderAndReadback } = await headless()
+  const canvas = DOMAdapter.get().createCanvas(32, 32) as unknown as VirtualCanvas
+  const context = canvas.getContext('2d')!
+  context.fillStyle = '#ff0000'
+  context.fillRect(0, 0, 16, 16)
+  const texture = Texture.from(canvas as unknown as Parameters<typeof Texture.from>[0])
+  expect(texture.source instanceof CanvasSource).toBe(true)
+  const sprite = new Sprite(texture)
+  sprite.width = 64
+  sprite.height = 64
+  app.stage.addChild(sprite)
+  const px = renderAndReadback()
+  expect(pixel(px, SIZE, 8, 8)).toEqual(RED)
+  expect(pixel(px, SIZE, 40, 8)).toEqual(BG)
+  expect(pixel(px, SIZE, 8, 40)).toEqual(BG)
+
+  const renderer = app.renderer as unknown as WebGPURenderer
+  const source = new Graphics().rect(0, 0, 16, 16).fill(0x00FF00)
+  const { pixels, width, height } = renderer.extract.pixels(source)
+  expect([width, height]).toEqual([16, 16])
+  expect(pixel(pixels as unknown as Uint8Array, width, 8, 8)).toEqual(GREEN)
+
+  // The extracted canvas is WebGPU-backed: drawing it into a 2D canvas reads it back.
+  const extracted = renderer.extract.canvas(source) as unknown as VirtualCanvas
+  expect([extracted.width, extracted.height]).toEqual([16, 16])
+  const twoD = DOMAdapter.get().createCanvas(16, 16) as unknown as VirtualCanvas
+  const twoDContext = twoD.getContext('2d')!
+  twoDContext.drawImage(extracted, 0, 0)
+  const image = twoDContext.getImageData(0, 0, 16, 16)
+  expect(pixel(image.data as unknown as Uint8Array, 16, 8, 8)).toEqual(GREEN)
+
+  // `extract.image` decodes the PNG data URL synchronously for a data URL (its size is known at once).
+  const extractedImage = await renderer.extract.image(source) as unknown as { width: number, height: number }
+  expect([extractedImage.width, extractedImage.height]).toEqual([16, 16])
+  const extractedTexture = renderer.extract.texture(source)
+  expect([extractedTexture.width, extractedTexture.height]).toEqual([16, 16])
+})
+
+test('Graphics.svg parses SVG markup and Text with a FillPattern paints the pattern', async () => {
+  const { app, renderAndReadback } = await headless()
+  const svg = new Graphics().svg('<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#00ff00"/></svg>')
+  expect(svg.context.instructions.length).toBeGreaterThan(0)
+  app.stage.addChild(svg)
+  expect(pixel(renderAndReadback(), SIZE, 8, 8)).toEqual(GREEN)
+
+  const pattern = new FillPattern(await quadTexture(), 'repeat')
+  const text = new Text({
+    text: 'MMMM',
+    style: {
+      fontFamily: 'Arial',
+      fontSize: 40,
+      fontWeight: 'bold',
+      fill: pattern,
+    },
+  })
+  expect(text.width).toBeGreaterThan(20)
+  app.stage.removeChildren()
+  app.stage.addChild(text)
+  const px = renderAndReadback()
+  let red = 0
+  let green = 0
+  let blue = 0
+  for (let y = 0; y < SIZE; y++) {
+    for (let x = 0; x < SIZE; x++) {
+      const p = pixel(px, SIZE, x, y)
+      if (p.r > 150 && p.g < 120 && p.b < 120)
+        red++
+      else if (p.g > 150 && p.r < 120 && p.b < 120)
+        green++
+      else if (p.b > 150 && p.r < 120 && p.g < 120)
+        blue++
+    }
+  }
+  expect(red).toBeGreaterThan(5)
+  expect(green).toBeGreaterThan(5)
+  expect(blue).toBeGreaterThan(5)
+})
+
+test('an unbound DOMAdapter canvas makes a WebGPU context, takes another device, and resizes its own texture', async () => {
+  const { app } = await headless()
+  const canvas = DOMAdapter.get().createCanvas(16, 16) as unknown as VirtualCanvas
+  const context = canvas.getContext('webgpu')!
+  expect(context).toBeTruthy()
+  expect(canvas.getContext('2d')).toBeNull()
+  const device = (app.renderer as WebGPURenderer).gpu.device
+  context.configure({ device, format: 'bgra8unorm', usage: 0x11 })
+  const texture = context.getCurrentTexture()
+  expect([texture.width, texture.height, texture.format]).toEqual([16, 16, 'bgra8unorm'])
+  canvas.width = 32
+  canvas.height = 8
+  const resized = context.getCurrentTexture()
+  expect([resized.width, resized.height]).toEqual([32, 8])
 })
 
 test('Text with style.trim and a radial FillGradient renders on the GPU, as does a radially filled Graphics', async () => {

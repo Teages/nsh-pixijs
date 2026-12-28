@@ -21,7 +21,7 @@ mod test_support;
 use nsh_core::prelude::*;
 use nsh_gpu::GpuRegistry;
 
-pub use canvas2d::NativeCanvas2D;
+pub use canvas2d::{NativeCanvas2D, NativeCanvasPattern};
 pub use gpu::WgpuDevice;
 pub use image_decode::NativeImageBitmap;
 pub use surface::{PixiGpuRenderer, PixiSurface};
@@ -34,6 +34,7 @@ fn native(registry: &mut Registry) {
     registry.class::<WgpuDevice>();
     registry.class::<NativeImageBitmap>();
     registry.class::<NativeCanvas2D>();
+    registry.class::<NativeCanvasPattern>();
     registry.gpu_renderer("nsh-pixijs/surface", PixiGpuRenderer::new);
 }
 
