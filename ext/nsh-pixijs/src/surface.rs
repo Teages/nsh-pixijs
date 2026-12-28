@@ -23,6 +23,12 @@
 //!
 //! Both sides only lock the slot's state, briefly and in one piece, so the
 //! surface may be drawn from any thread, while the view renders.
+//!
+//! A surface needs no view: [`PixiSurface::new_headless`] binds one to a
+//! device of the process's own (opened once for them all) with a target of
+//! the size asked, and [`WgpuDevice::readback_rgba`] reads its front buffer
+//! back as RGBA, so a scene renders and its pixels are checked with no
+//! window, as a test does.
 
 use std::{
     borrow::Cow,
@@ -71,6 +77,80 @@ pub(crate) fn slot(id: u32) -> Option<Arc<SurfaceSlot>> {
     lock(table()).get(&id).cloned()
 }
 
+// --- The headless device ------------------------------------------------------------
+
+/// The device of headless surfaces, native only: opened once for the process.
+#[cfg(not(target_arch = "wasm32"))]
+mod headless {
+    use std::sync::{Arc, OnceLock};
+
+    use nsh_gpu::wgpu::{self, DeviceDescriptor, RequestAdapterOptions};
+
+    type Device = Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>), String>;
+
+    /// The headless device and queue, opened on the first call and kept for
+    /// the process (or the reason none could be, kept as well: a machine
+    /// without a GPU answers the same every time).
+    pub(crate) fn device() -> Result<(Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+        static DEVICE: OnceLock<Device> = OnceLock::new();
+        DEVICE.get_or_init(open).clone()
+    }
+
+    /// As NSH opens a surface's device: the machine's adapter, with all of
+    /// its features and limits (a fallback one when none other answers, as
+    /// Mesa's lavapipe on a machine without a GPU; the default descriptor
+    /// when the adapter refuses its own limits), with no display handle, so
+    /// it opens with no window system. What `wgpu` checks outside the error
+    /// scopes TS pushes goes to stderr, as it goes to NSH's log for a view's
+    /// device (`wgpu`'s own default panics the engine thread).
+    fn open() -> Device {
+        pollster::block_on(async {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let adapter = match instance
+                .request_adapter(&RequestAdapterOptions::default())
+                .await
+            {
+                Ok(adapter) => adapter,
+                Err(_) => instance
+                    .request_adapter(&RequestAdapterOptions {
+                        force_fallback_adapter: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|error| format!("no GPU adapter for a headless surface, neither a default one nor a fallback one: {error}"))?,
+            };
+            let descriptor = DeviceDescriptor {
+                label: Some("nsh-pixijs headless"),
+                required_features: adapter.features(),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            };
+            let (device, queue) = match adapter.request_device(&descriptor).await {
+                Ok(device) => device,
+                Err(error) => {
+                    let fallback = DeviceDescriptor {
+                        label: Some("nsh-pixijs headless"),
+                        ..Default::default()
+                    };
+                    adapter
+                        .request_device(&fallback)
+                        .await
+                        .map_err(|fallback| {
+                            format!(
+                                "no device for a headless surface: not with the adapter's features and limits ({error}), nor with the defaults ({fallback})"
+                            )
+                        })?
+                }
+            };
+            device.on_uncaptured_error(Arc::new(|error| {
+                eprintln!("nsh-pixijs: headless device: uncaptured wgpu error: {error}");
+            }));
+            Ok((Arc::new(device), Arc::new(queue)))
+        })
+    }
+}
+
 // --- The surface ----------------------------------------------------------------------
 
 /// A surface a PixiJS scene draws into offscreen, shown by a GPU view.
@@ -88,6 +168,42 @@ pub struct PixiSurface {
 
 #[class]
 impl PixiSurface {
+    /// A surface no view shows, ready at once: bound to a device of the
+    /// process's own (opened once, and shared by every headless surface: the
+    /// machine's adapter's with all of its features and limits, or a
+    /// fallback one's, as Mesa's lavapipe on a machine without a GPU), with
+    /// the target `width` × `height` pixels in `Rgba8Unorm` at `scale` pixels
+    /// a point (1). A PixiJS renderer draws into it through a `WgpuDevice`
+    /// of it (`new WgpuDevice(surface)`, `surface.isReady` being `true`) and
+    /// what it presents is read back (`WgpuDevice.readbackRgba`): a scene is
+    /// rendered and its pixels checked with no window, as a test does.
+    /// Throws when no adapter answers, or the size is empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_headless(width: u32, height: u32, scale: Option<f64>) -> Result<Self, String> {
+        let target = Target::headless(width, height, scale)?;
+        let (device, queue) = headless::device()?;
+        let surface = PixiSurface::new();
+        surface.slot.bind_headless(device, queue, target);
+        Ok(surface)
+    }
+
+    /// Resizes a headless surface's target to `width` × `height` pixels at
+    /// `scale` pixels a point (1): the device stays (a `WgpuDevice` of it
+    /// goes on working), the next frame is drawn into buffers of the new
+    /// size, and until it is presented the last frame stays what
+    /// `readbackRgba` reads, in its own size. Throws as `newHeadless` does.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resize_headless(
+        &self,
+        width: u32,
+        height: u32,
+        scale: Option<f64>,
+    ) -> Result<(), String> {
+        self.slot
+            .set_target(Target::headless(width, height, scale)?);
+        Ok(())
+    }
+
     /// A surface of its own, ready once a view with a device draws it.
     pub fn new() -> Self {
         static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -178,10 +294,25 @@ impl PixiSurface {
     /// The devices the view prepared with for the surface so far: 0 until
     /// it does, then one more whenever NSH opens a device again (a surface
     /// left without GPU views closes its device after a while), which is
-    /// when what was made with the old one is no longer usable.
+    /// when what was made with the old one is no longer usable. A headless
+    /// surface's is 1 from the start.
     #[getter]
     pub fn device_generation(&self) -> u32 {
         self.slot.device_generation.load(Ordering::Relaxed)
+    }
+
+    /// The width in pixels of the frame `readbackRgba` reads: the last one
+    /// presented, 0 until one is.
+    #[getter]
+    pub fn presented_width(&self) -> u32 {
+        self.slot.front().map_or(0, |(_, width, _, _)| width)
+    }
+
+    /// The height in pixels of the frame `readbackRgba` reads: the last one
+    /// presented, 0 until one is.
+    #[getter]
+    pub fn presented_height(&self) -> u32 {
+        self.slot.front().map_or(0, |(_, _, height, _)| height)
     }
 
     /// Draws a frame into the surface's back buffer, with the device the
@@ -481,6 +612,51 @@ impl SurfaceSlot {
         lock(&self.state).target
     }
 
+    /// Binds the slot to a headless surface's `device` and `queue`, with no
+    /// view to wake, and reports `target` as its target: what a view's
+    /// renderer does on `prepare` and its first frame, at once. What was
+    /// made with the device before belongs to another, so the buffers go,
+    /// and the generation counts one more, as a `WgpuDevice` expects.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bind_headless(&self, device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>, target: Target) {
+        let mut state = lock(&self.state);
+        state.handle = Some(Handle {
+            device,
+            queue,
+            waker: GpuWaker::new(|| {}),
+        });
+        state.target = Some(target);
+        state.buffers = None;
+        self.device_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reports `target` as the slot's target, as a view does each frame:
+    /// the next frame's buffers are made for it; until then the last frame
+    /// presented stays the one shown.
+    fn set_target(&self, target: Target) {
+        lock(&self.state).target = Some(target);
+    }
+
+    /// The frame shown now: the front buffer's texture with its width,
+    /// height and format, once one was presented into the current buffers
+    /// (the device's and the target's); `None` before, and after the device
+    /// changed.
+    pub(crate) fn front(&self) -> Option<(Arc<wgpu::Texture>, u32, u32, TextureFormat)> {
+        let state = lock(&self.state);
+        let generation = self.device_generation.load(Ordering::Relaxed);
+        let buffers = state
+            .buffers
+            .as_ref()
+            .filter(|buffers| buffers.generation == generation && buffers.presented)?;
+        let (front, _) = buffers.front();
+        Some((
+            front.texture.clone(),
+            buffers.target.width,
+            buffers.target.height,
+            buffers.target.format,
+        ))
+    }
+
     /// The back buffer to draw the next frame into: its texture, its view,
     /// the target's size and format. The same until [`Self::present_backbuffer`],
     /// and made again when the target or the device changes.
@@ -568,6 +744,33 @@ pub(crate) struct Target {
     pub(crate) scale: f32,
 }
 
+impl Target {
+    /// A headless surface's target: `width` × `height` pixels in
+    /// `Rgba8Unorm` (the format frames are read back in) at `scale` pixels a
+    /// point (1). `Err` for an empty size or a scale that is not a positive
+    /// number.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn headless(width: u32, height: u32, scale: Option<f64>) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "a surface's target is at least 1 × 1 pixel, not {width} × {height}"
+            ));
+        }
+        let scale = scale.unwrap_or(1.0);
+        if !(scale.is_finite() && scale > 0.0) {
+            return Err(format!(
+                "a surface's scale is a positive number of pixels a point, not {scale}"
+            ));
+        }
+        Ok(Target {
+            format: TextureFormat::Rgba8Unorm,
+            width,
+            height,
+            scale: scale as f32,
+        })
+    }
+}
+
 /// What the surface's two buffers are for: drawn into (by the triangle or
 /// a PixiJS renderer), sampled by the blit, and copied to or from.
 pub(crate) const SURFACE_BUFFER_USAGES: TextureUsages = TextureUsages::RENDER_ATTACHMENT
@@ -594,6 +797,9 @@ struct Buffers {
     b: SurfaceBuffer,
     /// Whether `a` is the one shown.
     front_is_a: bool,
+    /// Whether a frame was presented into these buffers: until then the
+    /// front buffer is one nothing drew, and there is nothing to read back.
+    presented: bool,
     /// The triangle's pipeline and what it binds, made when first drawn.
     triangle: Option<Triangle>,
 }
@@ -648,6 +854,7 @@ impl Buffers {
             a: make(),
             b: make(),
             front_is_a: true,
+            presented: false,
             triangle: None,
         }
     }
@@ -673,6 +880,7 @@ impl Buffers {
 
     fn swap(&mut self) {
         self.front_is_a = !self.front_is_a;
+        self.presented = true;
     }
 }
 

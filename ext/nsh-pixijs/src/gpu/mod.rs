@@ -15,17 +15,18 @@
 //! view to blit it.
 //!
 //! Nothing here panics on what TS passes: every name and number is checked
-//! before it reaches `wgpu` (which would report it to NSH's log alone,
-//! through the uncaptured-error handler NSH installed and this leaves
-//! alone), and what `wgpu` checks itself is captured by the error scopes TS
-//! pushes. One exception is made safe by hand: `getBindGroupLayout` of an
+//! before it reaches `wgpu` (which would report it to the log alone, through
+//! the uncaptured-error handler NSH installed for a view's device and the
+//! headless one installs for itself, both left alone here), and what `wgpu`
+//! checks itself is captured by the error scopes TS pushes. One exception is made safe by hand: `getBindGroupLayout` of an
 //! index a pipeline has no layout for, which `wgpu` panics on.
 
 use std::{
     borrow::Cow,
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{Arc, mpsc},
+    time::Duration,
 };
 
 use nsh_core::prelude::*;
@@ -33,11 +34,12 @@ use nsh_gpu::wgpu;
 use serde_json::json;
 use wgpu::{
     AddressMode, BindingResource, BlendState, BufferBinding, BufferUsages, ColorTargetState,
-    CommandBuffer, CompareFunction, Extent3d, FilterMode, FragmentState, MipmapFilterMode,
-    MultisampleState, PipelineCompilationOptions, PolygonMode, PrimitiveState, RenderBundle,
-    RenderPipeline, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource,
-    StencilFaceState, StencilState, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
-    TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexState,
+    CommandBuffer, CompareFunction, Extent3d, FilterMode, FragmentState, MapMode, MipmapFilterMode,
+    MultisampleState, Origin3d, PipelineCompilationOptions, PolygonMode, PrimitiveState,
+    RenderBundle, RenderPipeline, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor,
+    ShaderSource, StencilFaceState, StencilState, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, TextureAspect, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension, VertexState,
 };
 
 use crate::{
@@ -328,6 +330,95 @@ impl WgpuDevice {
     /// present.
     pub fn present(&mut self) -> bool {
         self.slot.present_backbuffer()
+    }
+
+    // --- The surface --------------------------------------------------------------------------
+
+    /// The frame shown now, the last one presented, read back: `width ×
+    /// height × 4` bytes of RGBA8, rows from the top, tight (no padding
+    /// between the rows). A `Bgra8Unorm` surface (a macOS view's) comes back
+    /// as RGBA. The surface's buffer holds premultiplied colors, as PixiJS
+    /// renders them and the view shows them; with `unpremultiply` (the
+    /// default) their RGB is divided by their alpha, as a browser's
+    /// `getImageData` and a PNG hold them, and without it they are as the
+    /// GPU holds them. Sync: it waits for the frame and the copy. Throws
+    /// when nothing was presented yet (nothing drew into the surface), when
+    /// the surface's device changed, or when the copy failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn readback_rgba(&self, unpremultiply: Option<bool>) -> Result<Vec<u8>, String> {
+        self.check_current()?;
+        let (texture, width, height, format) = self
+            .slot
+            .front()
+            .ok_or("nothing was presented into the surface yet: render a frame first")?;
+        if width == 0 || height == 0 {
+            return Err(format!(
+                "the surface's frame is {width} × {height} pixels: nothing to read back"
+            ));
+        }
+        let unpremultiply = unpremultiply.unwrap_or(true);
+        let bgra = matches!(
+            format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        // A copy's rows are padded to the alignment; they are stripped below.
+        let row = width * 4;
+        let bytes_per_row =
+            row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nsh-pixijs readback"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("nsh-pixijs readback"),
+            });
+        encoder.copy_texture_to_buffer(
+            TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        // After the frame on the same queue: the copy reads what it drew.
+        self.queue.submit(Some(encoder.finish()));
+        let (sent, received) = mpsc::channel();
+        staging.slice(..).map_async(MapMode::Read, move |result| {
+            let _ = sent.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|error| format!("the device was lost reading a frame back: {error}"))?;
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| "the frame's readback was not mapped in 10 s".to_owned())?
+            .map_err(|error| format!("the frame's readback failed: {error}"))?;
+        let rgba = {
+            let copied = staging
+                .slice(..)
+                .get_mapped_range()
+                .expect("the readback is mapped");
+            frame_rgba(&copied, (width, height), bytes_per_row, bgra, unpremultiply)
+        };
+        staging.unmap();
+        Ok(rgba)
     }
 
     // --- Buffers ---------------------------------------------------------------------------------
@@ -1545,6 +1636,41 @@ impl Drop for WgpuDevice {
             drop(scope.pop());
         }
     }
+}
+
+/// The rows of a copied frame (`bytes_per_row` bytes each, of which the
+/// first `width × 4` are pixels) as tight RGBA8: BGRA swapped to RGBA when
+/// `bgra`, and premultiplied RGB divided by its alpha when `unpremultiply`.
+#[cfg(not(target_arch = "wasm32"))]
+fn frame_rgba(
+    copied: &[u8],
+    (width, height): (u32, u32),
+    bytes_per_row: u32,
+    bgra: bool,
+    unpremultiply: bool,
+) -> Vec<u8> {
+    let row = (width * 4) as usize;
+    let mut rgba = Vec::with_capacity(row * height as usize);
+    for line in copied[..(bytes_per_row * height) as usize].chunks_exact(bytes_per_row as usize) {
+        for &[one, two, three, alpha] in line[..row].as_chunks::<4>().0 {
+            let [r, g, b] = if bgra {
+                [three, two, one]
+            } else {
+                [one, two, three]
+            };
+            if unpremultiply {
+                rgba.extend_from_slice(&[
+                    image_decode::unpremultiply(r, alpha),
+                    image_decode::unpremultiply(g, alpha),
+                    image_decode::unpremultiply(b, alpha),
+                    alpha,
+                ]);
+            } else {
+                rgba.extend_from_slice(&[r, g, b, alpha]);
+            }
+        }
+    }
+    rgba
 }
 
 /// A fragment state's module, constants and targets, owned before the

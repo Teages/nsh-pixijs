@@ -23,6 +23,8 @@ export type { HostGpuBackend, HostGpuDevice } from './gpu/backend'
 export { GPUBufferUsage, GPUColorWrite, GPUMapMode, GPUShaderStage, GPUTextureUsage } from './gpu/constants'
 export { createWebGPUDevice, GpuError } from './gpu/webgpu-proxy'
 export type { GpuDevice, WebGPUDevice } from './gpu/webgpu-proxy'
+export { createHeadlessPixiApp } from './headless'
+export type { HeadlessPixiApp, HeadlessPixiAppOptions } from './headless'
 export { findCheck, findChecks, missingGlobals, runPixiProbe } from './pixi-probe'
 export type { PixiProbeCheck, PixiProbeGlobal, PixiProbeReport, PixiProbeStage } from './pixi-probe'
 // PixiJS v8 on native: the view, the runtime, the adapter, the event bridge, the canvas 2D context, the fonts, the XML parser and the WebGPU proxy.

@@ -13,6 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install software Vulkan and deterministic fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            fonts-dejavu-core \
+            fonts-noto-cjk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -39,24 +46,35 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       - name: Install nsh
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      # Its TSX is type checked where it runs: in an app that imports it.
+      # Its TSX is type checked and bundled where it runs: in an app that imports it.
       - name: Check and build the nshm in an app
         run: |
           nsh init "$RUNNER_TEMP/app" --template ts --name nshm-check
           cd "$RUNNER_TEMP/app"
           nsh add --path "$GITHUB_WORKSPACE"
+          printf '{"private": true, "type": "module"}\n' > package.json
+          pnpm add pixi.js@^8.24.0
           cat > App.tsx <<'EOF'
           import { mount, View } from "nsh";
-          import { CounterButton } from "nsh-pixijs";
+          import { CounterButton, PixiView } from "nsh-pixijs";
 
           function App() {
             return (
-              <View class="flex-1 items-center justify-center bg-background">
+              <View class="flex-1 items-center justify-center gap-4 bg-background">
                 <CounterButton label="Press it" />
+                <PixiView style={{ width: 240, height: 240 }} />
               </View>
             );
           }
@@ -71,6 +89,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install software Vulkan and deterministic fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers \
+            fonts-dejavu-core \
+            fonts-noto-cjk
       - name: Install nsh
         run: |
           curl -fsSL https://nsh.dev/install.sh | sh

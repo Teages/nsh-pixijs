@@ -1,0 +1,1131 @@
+import type { HostGpuBackend, HostGpuDevice } from 'nsh-pixijs'
+import { createWebGPUDevice, GPUBufferUsage, GPUColorWrite, GPUShaderStage, GPUTextureUsage } from 'nsh-pixijs'
+import { expect, test } from 'nsh/test'
+
+interface WriteRecord {
+  bufferId: number
+  offset: number
+  data: number[]
+}
+
+interface AcquiredSurface {
+  textureId: number
+  width: number
+  height: number
+  format: GPUTextureFormat
+}
+
+function setup() {
+  let nextId = 1
+  const id = () => nextId++
+
+  const state = {
+    writes: [] as WriteRecord[],
+    bufferCreates: [] as { id: number, size: number, usage: number, mappedAtCreation: boolean, label: string | null | undefined }[],
+    destroyedBuffers: [] as number[],
+    textureDescs: [] as { id: number, descriptor: unknown }[],
+    textureViewCreates: [] as { id: number, textureId: number, descriptorJson: string | undefined }[],
+    destroyedTextures: [] as number[],
+    destroyedTextureViews: [] as number[],
+    samplerDescs: [] as { id: number, descriptor: unknown }[],
+    shaderModules: [] as { id: number, code: string, label: string | null | undefined }[],
+    bindGroupLayoutDescs: [] as { id: number, descriptor: unknown }[],
+    pipelineLayoutDescs: [] as { id: number, descriptor: unknown }[],
+    bindGroupDescs: [] as { id: number, descriptor: unknown }[],
+    renderPipelineDescs: [] as { id: number, descriptor: unknown }[],
+    finishBundleCalls: [] as { descriptor: unknown, ops: unknown }[],
+    encoderCalls: [] as unknown[],
+    commandBufferIds: [] as number[],
+    submits: [] as { ids: number[], presentAfter: boolean }[],
+    errorScopesPushed: [] as string[],
+    nextError: null as string | null,
+    acquired: {
+      textureId: 100,
+      width: 64,
+      height: 64,
+      format: 'bgra8unorm',
+    } as AcquiredSurface,
+  }
+
+  const host: HostGpuDevice = {
+    surfaceId: 1,
+    deviceGeneration: 1,
+    isCurrent: true,
+    limitsJson: () => '{}',
+    featuresJson: () => '[]',
+    preferredFormat: () => 'bgra8unorm',
+    acquireSurfaceTexture: () => JSON.stringify(state.acquired),
+    present: () => true,
+    createBuffer: (size, usage, mappedAtCreation, label) => {
+      const bufferId = id()
+      state.bufferCreates.push({
+        id: bufferId,
+        size,
+        usage,
+        mappedAtCreation,
+        label,
+      })
+      return bufferId
+    },
+    writeBuffer: (bufferId, offset, data) => {
+      state.writes.push({
+        bufferId,
+        offset,
+        data: [...data],
+      })
+    },
+    destroyBuffer: (bufferId) => {
+      state.destroyedBuffers.push(bufferId)
+    },
+    createTexture: (descJson) => {
+      const textureId = id()
+      state.textureDescs.push({
+        id: textureId,
+        descriptor: JSON.parse(descJson),
+      })
+      return textureId
+    },
+    createTextureView: (textureId, descJson) => {
+      const viewId = id()
+      state.textureViewCreates.push({ id: viewId, textureId, descriptorJson: descJson ?? undefined })
+      return viewId
+    },
+    destroyTexture: (textureId) => {
+      state.destroyedTextures.push(textureId)
+    },
+    destroyTextureView: (viewId) => {
+      state.destroyedTextureViews.push(viewId)
+    },
+    writeTexture: (..._args: Parameters<HostGpuDevice['writeTexture']>) => {},
+    copyImageBitmapToTexture: (..._args: Parameters<HostGpuDevice['copyImageBitmapToTexture']>) => {},
+    copyCanvas2dToTexture: (..._args: Parameters<HostGpuDevice['copyCanvas2dToTexture']>) => {},
+    createSampler: (descJson) => {
+      const samplerId = id()
+      state.samplerDescs.push({
+        id: samplerId,
+        descriptor: JSON.parse(descJson),
+      })
+      return samplerId
+    },
+    destroySampler: (_id) => {},
+    createShaderModule: (code, label) => {
+      const moduleId = id()
+      state.shaderModules.push({ id: moduleId, code, label })
+      return moduleId
+    },
+    destroyShaderModule: (_id) => {},
+    createBindGroupLayout: (descJson) => {
+      const layoutId = id()
+      state.bindGroupLayoutDescs.push({
+        id: layoutId,
+        descriptor: JSON.parse(descJson),
+      })
+      return layoutId
+    },
+    createPipelineLayout: (descJson) => {
+      const layoutId = id()
+      state.pipelineLayoutDescs.push({
+        id: layoutId,
+        descriptor: JSON.parse(descJson),
+      })
+      return layoutId
+    },
+    createBindGroup: (descJson) => {
+      const groupId = id()
+      state.bindGroupDescs.push({
+        id: groupId,
+        descriptor: JSON.parse(descJson),
+      })
+      return groupId
+    },
+    destroyBindGroup: (_id) => {},
+    destroyBindGroupLayout: (_id) => {},
+    destroyPipelineLayout: (_id) => {},
+    createRenderPipeline: (descJson) => {
+      const pipelineId = id()
+      state.renderPipelineDescs.push({
+        id: pipelineId,
+        descriptor: JSON.parse(descJson),
+      })
+      return pipelineId
+    },
+    renderPipelineGetBindGroupLayout: (_pipelineId, _index) => id(),
+    createComputePipeline: _descJson => id(),
+    computePipelineGetBindGroupLayout: (_pipelineId, _index) => id(),
+    destroyRenderPipeline: (_id) => {},
+    destroyComputePipeline: (_id) => {},
+    finishRenderBundle: (descJson, opsJson) => {
+      state.finishBundleCalls.push({
+        descriptor: JSON.parse(descJson),
+        ops: JSON.parse(opsJson),
+      })
+      return id()
+    },
+    destroyRenderBundle: (_id) => {},
+    finishCommandEncoder: (opsJson) => {
+      state.encoderCalls.push(JSON.parse(opsJson))
+      const commandId = id()
+      state.commandBufferIds.push(commandId)
+      return commandId
+    },
+    submit: (commandIds, presentAfter) => {
+      state.submits.push({
+        ids: [...commandIds],
+        presentAfter,
+      })
+    },
+    pushErrorScope: (filter) => {
+      state.errorScopesPushed.push(filter)
+    },
+    popErrorScope: () => {
+      const error = state.nextError
+      state.nextError = null
+      return error
+    },
+    dispose: () => {},
+  }
+
+  const backendState = {
+    presentCalls: [] as HostGpuDevice[],
+    presentResult: true,
+  }
+  const backend: HostGpuBackend = {
+    createDevice: () => {
+      throw new Error('createDevice is not used by the proxy tests')
+    },
+    decodeImage: () => {
+      throw new Error('decodeImage is not used by the proxy tests')
+    },
+    createImage: () => {
+      throw new Error('createImage is not used by the proxy tests')
+    },
+    present: (target) => {
+      backendState.presentCalls.push(target)
+      return backendState.presentResult
+    },
+  }
+
+  const { device } = createWebGPUDevice(host, backend)
+  return { device, host, state, backendState }
+}
+
+function expectCleanJson(descriptor: unknown): void {
+  const json = JSON.stringify(descriptor)
+  expect(json).not.toContain('[object')
+  expect(json).not.toContain('undefined')
+}
+
+test('queue.writeBuffer counts elements for typed arrays and bytes for ArrayBuffer/DataView, respecting view byteOffset', () => {
+  const { device, state } = setup()
+  const buffer = device.createBuffer({ size: 128, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.VERTEX })
+  const bufferId = state.bufferCreates[0]!.id
+
+  // Uint8Array: dataOffset/size are elements; subarray byteOffset is respected.
+  device.queue.writeBuffer(buffer, 0, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), 2, 4)
+  const bytesBase = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17])
+  const bytesSub = bytesBase.subarray(2, 8)
+  device.queue.writeBuffer(buffer, 4, bytesSub, 2, 4)
+
+  // Uint16Array: two Uint16 elements, not two bytes.
+  const u16 = new Uint16Array([0x1122, 0x3344, 0x5566, 0x7788]).subarray(1)
+  device.queue.writeBuffer(buffer, 8, u16, 1, 2)
+  const u16Expected = [
+    ...new Uint8Array(new Uint16Array([0x5566, 0x7788]).buffer),
+  ]
+
+  // Float32Array: two Float32 elements from a subarray with a non-zero byteOffset.
+  const f32 = new Float32Array([1.5, 2.5, 3.5, 4.5, 5.5]).subarray(1)
+  device.queue.writeBuffer(buffer, 16, f32, 1, 2)
+  const f32Expected = [
+    ...new Uint8Array(new Float32Array([3.5, 4.5]).buffer),
+  ]
+
+  // ArrayBuffer: dataOffset/size are bytes.
+  const arrayBuffer = new Uint8Array([9, 8, 7, 6, 5, 4]).buffer
+  device.queue.writeBuffer(buffer, 24, arrayBuffer, 2, 4)
+
+  // DataView: dataOffset/size are bytes and relative to the view's byteOffset.
+  const dataView = new DataView(new Uint8Array([20, 21, 22, 23, 24, 25, 26, 27]).buffer, 2, 5)
+  device.queue.writeBuffer(buffer, 28, dataView, 1, 4)
+
+  // An odd-sized tail is zero-padded to the bridge's 4-byte alignment.
+  device.queue.writeBuffer(buffer, 36, new Uint8Array([0xAA, 0xBB, 0xCC]))
+
+  expect(state.writes).toEqual([
+    {
+      bufferId,
+      offset: 0,
+      data: [3, 4, 5, 6],
+    },
+    {
+      bufferId,
+      offset: 4,
+      data: [14, 15, 16, 17],
+    },
+    { bufferId, offset: 8, data: u16Expected },
+    { bufferId, offset: 16, data: f32Expected },
+    {
+      bufferId,
+      offset: 24,
+      data: [7, 6, 5, 4],
+    },
+    {
+      bufferId,
+      offset: 28,
+      data: [23, 24, 25, 26],
+    },
+    {
+      bufferId,
+      offset: 36,
+      data: [0xAA, 0xBB, 0xCC, 0],
+    },
+  ])
+})
+
+test('mappedAtCreation buffers write mapped ranges back on unmap and refuse further ranges', () => {
+  const { device, state } = setup()
+  const buffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_WRITE,
+    mappedAtCreation: true,
+  })
+  const bufferId = state.bufferCreates[0]!.id
+  expect(state.bufferCreates[0]).toMatchObject({
+    id: bufferId,
+    size: 16,
+    mappedAtCreation: true,
+  })
+  expect(buffer.mapState).toBe('mapped')
+
+  const mapped = buffer.getMappedRange()
+  expect(mapped.byteLength).toBe(16)
+  const full = new Uint8Array(mapped)
+  for (let i = 0; i < full.length; i++)
+    full[i] = i
+
+  const subrange = buffer.getMappedRange(8, 4)
+  expect(subrange.byteLength).toBe(4)
+  new Uint8Array(subrange).set([0xDE, 0xAD, 0xBE, 0xEF])
+
+  buffer.unmap()
+  expect(buffer.mapState).toBe('unmapped')
+  expect(state.writes).toEqual([
+    {
+      bufferId,
+      offset: 0,
+      data: [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        0xDE,
+        0xAD,
+        0xBE,
+        0xEF,
+        12,
+        13,
+        14,
+        15,
+      ],
+    },
+  ])
+  expect(() => buffer.getMappedRange()).toThrow(/not mapped/)
+  expect(() => buffer.unmap()).toThrow(/not mapped/)
+
+  // A size that is not a multiple of 4 is padded with zeros for the host.
+  const odd = device.createBuffer({
+    size: 6,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_WRITE,
+    mappedAtCreation: true,
+  })
+  const oddId = state.bufferCreates[1]!.id
+  expect(state.bufferCreates[1]!.size).toBe(8)
+  new Uint8Array(odd.getMappedRange()).set([1, 2, 3, 4, 5, 6])
+  odd.unmap()
+  expect(state.writes[1]).toEqual({
+    bufferId: oddId,
+    offset: 0,
+    data: [1, 2, 3, 4, 5, 6, 0, 0],
+  })
+})
+
+test('serialize.ts writes render bundle encoder descriptors and default read-only flags', () => {
+  const { device, state } = setup()
+
+  const explicit = device.createRenderBundleEncoder({
+    label: 'scene bundle',
+    colorFormats: ['bgra8unorm', null],
+    depthStencilFormat: 'depth24plus-stencil8',
+    sampleCount: 4,
+    depthReadOnly: true,
+    stencilReadOnly: true,
+  })
+  explicit.draw(3)
+  const bundle = explicit.finish({ label: 'bundle label' })
+  expect(bundle.label).toBe('bundle label')
+  expect(state.finishBundleCalls).toHaveLength(1)
+  expect(state.finishBundleCalls[0]!.descriptor).toEqual({
+    label: 'scene bundle',
+    colorFormats: ['bgra8unorm', null],
+    depthStencilFormat: 'depth24plus-stencil8',
+    sampleCount: 4,
+    depthReadOnly: true,
+    stencilReadOnly: true,
+  })
+  expect(state.finishBundleCalls[0]!.ops).toEqual([
+    {
+      op: 'draw',
+      vertexCount: 3,
+      instanceCount: 1,
+      firstVertex: 0,
+      firstInstance: 0,
+    },
+  ])
+  expectCleanJson(state.finishBundleCalls[0]!.descriptor)
+
+  const defaults = device.createRenderBundleEncoder({
+    colorFormats: ['rgba8unorm'],
+  })
+  defaults.finish()
+  expect(state.finishBundleCalls[1]!.descriptor).toEqual({
+    colorFormats: ['rgba8unorm'],
+    sampleCount: 1,
+    depthReadOnly: false,
+    stencilReadOnly: false,
+  })
+})
+
+test('serialize.ts writes render pipeline descriptors with ids for resources, layouts, blend and depth state', () => {
+  const { device, state } = setup()
+  const vertexModule = device.createShaderModule({ code: '@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0); }', label: 'vs' })
+  const fragmentModule = device.createShaderModule({ code: '@fragment fn fs() -> @location(0) vec4f { return vec4f(1); }', label: 'fs' })
+  const vertexModuleId = state.shaderModules[0]!.id
+  const fragmentModuleId = state.shaderModules[1]!.id
+
+  device.createRenderPipeline({
+    label: 'auto pipeline',
+    layout: 'auto',
+    vertex: {
+      module: vertexModule,
+      entryPoint: 'vs',
+      constants: { scale: 2 },
+      buffers: [
+        {
+          arrayStride: 24,
+          attributes: [
+            { format: 'float32x3', offset: 0, shaderLocation: 0 },
+            { format: 'float32x2', offset: 12, shaderLocation: 1 },
+          ],
+        },
+        {
+          arrayStride: 16,
+          stepMode: 'instance',
+          attributes: [
+            { format: 'float32x4', offset: 0, shaderLocation: 2 },
+          ],
+        },
+        null,
+      ],
+    },
+    primitive: {
+      topology: 'triangle-strip',
+      stripIndexFormat: 'uint32',
+      frontFace: 'cw',
+      cullMode: 'back',
+      unclippedDepth: true,
+    },
+    depthStencil: {
+      format: 'depth24plus-stencil8',
+      depthWriteEnabled: true,
+      depthCompare: 'less-equal',
+      stencilFront: {
+        compare: 'always',
+        failOp: 'keep',
+        depthFailOp: 'keep',
+        passOp: 'replace',
+      },
+      stencilBack: {
+        compare: 'never',
+        failOp: 'zero',
+        depthFailOp: 'zero',
+        passOp: 'invert',
+      },
+      stencilReadMask: 0xFF,
+      stencilWriteMask: 0x0F,
+      depthBias: 2,
+      depthBiasSlopeScale: 1.5,
+      depthBiasClamp: 0.25,
+    },
+    multisample: {
+      count: 4,
+      mask: 0xF,
+      alphaToCoverageEnabled: true,
+    },
+    fragment: {
+      module: fragmentModule,
+      entryPoint: 'fs',
+      targets: [
+        {
+          format: 'bgra8unorm',
+          blend: {
+            color: {
+              srcFactor: 'src-alpha',
+              dstFactor: 'one-minus-src-alpha',
+              operation: 'add',
+            },
+            alpha: {
+              srcFactor: 'one',
+              dstFactor: 'zero',
+              operation: 'add',
+            },
+          },
+          writeMask: GPUColorWrite.ALL,
+        },
+        {
+          format: 'rgba8unorm',
+        },
+        null,
+      ],
+    },
+  })
+
+  const descriptor = state.renderPipelineDescs[0]!.descriptor
+  expect(descriptor).toEqual({
+    label: 'auto pipeline',
+    layout: 'auto',
+    vertex: {
+      module: vertexModuleId,
+      entryPoint: 'vs',
+      constants: { scale: 2 },
+      buffers: [
+        {
+          arrayStride: 24,
+          stepMode: 'vertex',
+          attributes: [
+            { format: 'float32x3', offset: 0, shaderLocation: 0 },
+            { format: 'float32x2', offset: 12, shaderLocation: 1 },
+          ],
+        },
+        {
+          arrayStride: 16,
+          stepMode: 'instance',
+          attributes: [
+            { format: 'float32x4', offset: 0, shaderLocation: 2 },
+          ],
+        },
+        null,
+      ],
+    },
+    primitive: {
+      topology: 'triangle-strip',
+      stripIndexFormat: 'uint32',
+      frontFace: 'cw',
+      cullMode: 'back',
+      unclippedDepth: true,
+    },
+    depthStencil: {
+      format: 'depth24plus-stencil8',
+      depthWriteEnabled: true,
+      depthCompare: 'less-equal',
+      stencilFront: {
+        compare: 'always',
+        failOp: 'keep',
+        depthFailOp: 'keep',
+        passOp: 'replace',
+      },
+      stencilBack: {
+        compare: 'never',
+        failOp: 'zero',
+        depthFailOp: 'zero',
+        passOp: 'invert',
+      },
+      stencilReadMask: 0xFF,
+      stencilWriteMask: 0x0F,
+      depthBias: 2,
+      depthBiasSlopeScale: 1.5,
+      depthBiasClamp: 0.25,
+    },
+    multisample: {
+      count: 4,
+      mask: 0xF,
+      alphaToCoverageEnabled: true,
+    },
+    fragment: {
+      module: fragmentModuleId,
+      entryPoint: 'fs',
+      targets: [
+        {
+          format: 'bgra8unorm',
+          blend: {
+            color: {
+              srcFactor: 'src-alpha',
+              dstFactor: 'one-minus-src-alpha',
+              operation: 'add',
+            },
+            alpha: {
+              srcFactor: 'one',
+              dstFactor: 'zero',
+              operation: 'add',
+            },
+          },
+          writeMask: GPUColorWrite.ALL,
+        },
+        {
+          format: 'rgba8unorm',
+          writeMask: 0xF,
+        },
+        null,
+      ],
+    },
+  })
+  expectCleanJson(descriptor)
+
+  const bindGroupLayout = device.createBindGroupLayout({
+    label: 'frame layout',
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+      },
+    ],
+  })
+  const pipelineLayout = device.createPipelineLayout({
+    label: 'frame pipeline layout',
+    bindGroupLayouts: [bindGroupLayout],
+  })
+  const bindGroupLayoutId = state.bindGroupLayoutDescs[0]!.id
+  const pipelineLayoutId = state.pipelineLayoutDescs[0]!.id
+  expect(state.pipelineLayoutDescs[0]!.descriptor).toEqual({
+    label: 'frame pipeline layout',
+    bindGroupLayouts: [bindGroupLayoutId],
+  })
+
+  device.createRenderPipeline({
+    label: 'explicit layout pipeline',
+    layout: pipelineLayout,
+    vertex: { module: vertexModule },
+  })
+  const explicit = state.renderPipelineDescs[1]!.descriptor
+  expect(explicit).toEqual({
+    label: 'explicit layout pipeline',
+    layout: { pipelineLayoutId },
+    vertex: {
+      module: vertexModuleId,
+      buffers: [],
+    },
+    multisample: {
+      count: 1,
+      mask: 0xFFFF_FFFF,
+      alphaToCoverageEnabled: false,
+    },
+  })
+  expectCleanJson(explicit)
+})
+
+test('serialize.ts writes bind group, texture and sampler descriptors as plain JSON with resource ids', () => {
+  const { device, state } = setup()
+  const buffer = device.createBuffer({ size: 512, usage: GPUBufferUsage.UNIFORM })
+  const bufferId = state.bufferCreates[0]!.id
+  const sampler = device.createSampler({
+    label: 'nearest',
+    addressModeU: 'repeat',
+    addressModeV: 'mirror-repeat',
+    addressModeW: 'clamp-to-edge',
+    magFilter: 'nearest',
+    minFilter: 'linear',
+    mipmapFilter: 'nearest',
+    lodMinClamp: 0,
+    lodMaxClamp: 16,
+    compare: 'less-equal',
+    maxAnisotropy: 8,
+    extraUnrelatedField: 'must not reach the host',
+  } as GPUSamplerDescriptor & { extraUnrelatedField: string })
+  const samplerId = state.samplerDescs[0]!.id
+  expect(state.samplerDescs[0]!.descriptor).toEqual({
+    label: 'nearest',
+    addressModeU: 'repeat',
+    addressModeV: 'mirror-repeat',
+    addressModeW: 'clamp-to-edge',
+    magFilter: 'nearest',
+    minFilter: 'linear',
+    mipmapFilter: 'nearest',
+    lodMinClamp: 0,
+    lodMaxClamp: 16,
+    compare: 'less-equal',
+    maxAnisotropy: 8,
+  })
+  expectCleanJson(state.samplerDescs[0]!.descriptor)
+  expect(sampler.label).toBe('nearest')
+
+  device.createSampler()
+  expect(state.samplerDescs[1]!.descriptor).toEqual({})
+
+  const texture = device.createTexture({
+    label: 'target',
+    size: { width: 64, height: 32, depthOrArrayLayers: 2 },
+    mipLevelCount: 4,
+    sampleCount: 1,
+    dimension: '2d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    viewFormats: ['rgba8unorm-srgb'],
+  })
+  expect(texture.width).toBe(64)
+  expect(texture.height).toBe(32)
+  expect(texture.depthOrArrayLayers).toBe(2)
+  expect(texture.mipLevelCount).toBe(4)
+  expect(texture.format).toBe('rgba8unorm')
+  expect(state.textureDescs[0]!.descriptor).toEqual({
+    label: 'target',
+    size: { width: 64, height: 32, depthOrArrayLayers: 2 },
+    mipLevelCount: 4,
+    sampleCount: 1,
+    dimension: '2d',
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    viewFormats: ['rgba8unorm-srgb'],
+  })
+  expectCleanJson(state.textureDescs[0]!.descriptor)
+
+  device.createTexture({
+    size: [16, 8],
+    format: 'bgra8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+  })
+  expect(state.textureDescs[1]!.descriptor).toEqual({
+    size: { width: 16, height: 8 },
+    mipLevelCount: 1,
+    sampleCount: 1,
+    dimension: '2d',
+    format: 'bgra8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+    viewFormats: [],
+  })
+
+  const view = texture.createView({ label: 'view', dimension: '2d', aspect: 'all' })
+  expect(view.label).toBe('view')
+  expect(state.textureViewCreates[0]!.textureId).toBe(state.textureDescs[0]!.id)
+  expect(state.textureViewCreates[0]!.descriptorJson).toBe(JSON.stringify({
+    label: 'view',
+    dimension: '2d',
+    aspect: 'all',
+  }))
+
+  const bindGroupLayout = device.createBindGroupLayout({
+    label: 'bind group layout',
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.FRAGMENT,
+        sampler: { type: 'filtering' },
+      },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: '2d' },
+      },
+      {
+        binding: 3,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+      },
+    ],
+  })
+  const bindGroupLayoutId = state.bindGroupLayoutDescs[0]!.id
+  expect(state.bindGroupLayoutDescs[0]!.descriptor).toEqual({
+    label: 'bind group layout',
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+      },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.FRAGMENT,
+        sampler: { type: 'filtering' },
+      },
+      {
+        binding: 2,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: 'float', viewDimension: '2d', multisampled: false },
+      },
+      {
+        binding: 3,
+        visibility: GPUShaderStage.COMPUTE,
+        storageTexture: { access: 'write-only', format: 'rgba8unorm', viewDimension: '2d' },
+      },
+    ],
+  })
+  expectCleanJson(state.bindGroupLayoutDescs[0]!.descriptor)
+
+  const bindGroup = device.createBindGroup({
+    label: 'frame bind group',
+    layout: bindGroupLayout,
+    entries: [
+      {
+        binding: 0,
+        resource: { buffer, offset: 256, size: 128 },
+      },
+      { binding: 1, resource: sampler },
+      { binding: 2, resource: view },
+      {
+        binding: 3,
+        resource: { buffer },
+      },
+    ],
+  })
+  expect(bindGroup.label).toBe('frame bind group')
+  const bindGroupDescriptor = state.bindGroupDescs[0]!.descriptor
+  expect(bindGroupDescriptor).toEqual({
+    label: 'frame bind group',
+    layout: bindGroupLayoutId,
+    entries: [
+      {
+        binding: 0,
+        resource: { buffer: bufferId, offset: 256, size: 128 },
+      },
+      {
+        binding: 1,
+        resource: { sampler: samplerId },
+      },
+      {
+        binding: 2,
+        resource: { textureView: state.textureViewCreates[0]!.id },
+      },
+      {
+        binding: 3,
+        resource: { buffer: bufferId, offset: 0, size: null },
+      },
+    ],
+  })
+  expectCleanJson(bindGroupDescriptor)
+})
+
+test('a command encoder batches every recorded pass op into one finishCommandEncoder call and submits once', () => {
+  const { device, state, backendState } = setup()
+  const colorTexture = device.createTexture({
+    size: { width: 640, height: 480 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const resolveTexture = device.createTexture({
+    size: { width: 640, height: 480 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const depthTexture = device.createTexture({
+    size: { width: 640, height: 480 },
+    format: 'depth24plus-stencil8',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const colorView = colorTexture.createView()
+  const resolveView = resolveTexture.createView()
+  const depthView = depthTexture.createView()
+  const [colorViewId, resolveViewId, depthViewId] = state.textureViewCreates.map(view => view.id)
+
+  const vertexBuffer = device.createBuffer({ size: 256, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX })
+  const indexBuffer = device.createBuffer({ size: 128, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX })
+  const vertexBufferId = state.bufferCreates[0]!.id
+  const indexBufferId = state.bufferCreates[1]!.id
+
+  const shader = device.createShaderModule({ code: '@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0); }' })
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs' },
+  })
+  const pipelineId = state.renderPipelineDescs[0]!.id
+  const bindGroupLayout = device.createBindGroupLayout({ entries: [] })
+  const bindGroup = device.createBindGroup({ layout: bindGroupLayout, entries: [] })
+  const bindGroupId = state.bindGroupDescs[0]!.id
+
+  const encoder = device.createCommandEncoder({ label: 'frame encoder' })
+  expect(state.encoderCalls).toHaveLength(0)
+  const pass = encoder.beginRenderPass({
+    label: 'main pass',
+    colorAttachments: [
+      {
+        view: colorView,
+        resolveTarget: resolveView,
+        clearValue: [0.1, 0.2, 0.3, 1],
+        loadOp: 'clear',
+        storeOp: 'store',
+      },
+      null,
+    ],
+    depthStencilAttachment: {
+      view: depthView,
+      depthLoadOp: 'clear',
+      depthStoreOp: 'store',
+      depthClearValue: 0.75,
+      depthReadOnly: false,
+      stencilLoadOp: 'clear',
+      stencilStoreOp: 'store',
+      stencilClearValue: 3,
+      stencilReadOnly: true,
+    },
+  })
+  pass.setPipeline(pipeline)
+  pass.setBindGroup(0, bindGroup, [16, 32])
+  pass.setBindGroup(1, bindGroup)
+  pass.setVertexBuffer(0, vertexBuffer, 8, 64)
+  pass.setVertexBuffer(1, vertexBuffer)
+  pass.setIndexBuffer(indexBuffer, 'uint16', 4, 12)
+  pass.setViewport(0, 0, 640, 480, 0, 1)
+  pass.setScissorRect(4, 5, 100, 200)
+  pass.setStencilReference(7)
+  pass.drawIndexed(6, 2, 1, 3, 4)
+  pass.draw(3)
+  pass.setBlendConstant([0.5, 0.25, 0.125])
+  pass.insertDebugMarker('ignored by the bridge')
+  expect(state.encoderCalls).toHaveLength(0)
+  pass.end()
+  expect(() => pass.draw(1)).toThrow(/pass is ended/)
+
+  const command = encoder.finish({ label: 'frame command' })
+  expect(command.label).toBe('frame command')
+  expect(state.encoderCalls).toHaveLength(1)
+  expect(state.encoderCalls[0]).toEqual([
+    {
+      op: 'beginRenderPass',
+      label: 'main pass',
+      colorAttachments: [
+        {
+          viewId: colorViewId,
+          resolveTargetId: resolveViewId,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: { r: 0.1, g: 0.2, b: 0.3, a: 1 },
+        },
+        null,
+      ],
+      depthStencilAttachment: {
+        viewId: depthViewId,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+        depthClearValue: 0.75,
+        depthReadOnly: false,
+        stencilLoadOp: 'clear',
+        stencilStoreOp: 'store',
+        stencilClearValue: 3,
+        stencilReadOnly: true,
+      },
+      ops: [
+        { op: 'setPipeline', pipeline: pipelineId },
+        {
+          op: 'setBindGroup',
+          index: 0,
+          bindGroup: bindGroupId,
+          dynamicOffsets: [16, 32],
+        },
+        {
+          op: 'setBindGroup',
+          index: 1,
+          bindGroup: bindGroupId,
+          dynamicOffsets: [],
+        },
+        {
+          op: 'setVertexBuffer',
+          slot: 0,
+          buffer: vertexBufferId,
+          offset: 8,
+          size: 64,
+        },
+        {
+          op: 'setVertexBuffer',
+          slot: 1,
+          buffer: vertexBufferId,
+          offset: 0,
+          size: null,
+        },
+        {
+          op: 'setIndexBuffer',
+          buffer: indexBufferId,
+          format: 'uint16',
+          offset: 4,
+          size: 12,
+        },
+        {
+          op: 'setViewport',
+          x: 0,
+          y: 0,
+          width: 640,
+          height: 480,
+        },
+        {
+          op: 'setScissorRect',
+          x: 4,
+          y: 5,
+          width: 100,
+          height: 200,
+        },
+        { op: 'setStencilReference', reference: 7 },
+        {
+          op: 'drawIndexed',
+          indexCount: 6,
+          instanceCount: 2,
+          firstIndex: 1,
+          baseVertex: 3,
+          firstInstance: 4,
+        },
+        {
+          op: 'draw',
+          vertexCount: 3,
+          instanceCount: 1,
+          firstVertex: 0,
+          firstInstance: 0,
+        },
+        {
+          op: 'setBlendConstant',
+          color: { r: 0.5, g: 0.25, b: 0.125, a: 1 },
+        },
+      ],
+    },
+  ])
+  expectCleanJson(state.encoderCalls[0])
+
+  device.queue.submit([command])
+  expect(state.submits).toEqual([
+    {
+      ids: [state.commandBufferIds[0]!],
+      presentAfter: false,
+    },
+  ])
+  expect(backendState.presentCalls).toHaveLength(0)
+  expect(() => device.queue.submit([command])).toThrow(/submitted already/)
+})
+
+test('submit presents only after a fresh surface acquisition and retires the previous surface view', () => {
+  const { device, host, state, backendState } = setup()
+  const canvas = {} as HTMLCanvasElement
+  const context = device.canvasContext(canvas)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+
+  state.acquired = {
+    textureId: 100,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture1 = context.getCurrentTexture()
+  const view1 = texture1.createView()
+  const view1Id = state.textureViewCreates[0]!.id
+
+  // An upload command with no surface attachment does not present, and leaves
+  // the acquired surface dirty for the real frame command.
+  const uploadEncoder = device.createCommandEncoder()
+  const upload = uploadEncoder.finish()
+  device.queue.submit([upload])
+  expect(state.submits[0]).toEqual({
+    ids: [state.commandBufferIds[0]!],
+    presentAfter: false,
+  })
+  expect(backendState.presentCalls).toHaveLength(0)
+
+  // Drawing into the acquired back buffer presents through the backend.
+  const frame1Encoder = device.createCommandEncoder()
+  const frame1Pass = frame1Encoder.beginRenderPass({
+    colorAttachments: [
+      { view: view1, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  frame1Pass.end()
+  const frame1 = frame1Encoder.finish()
+  device.queue.submit([frame1])
+  expect(state.submits[1]).toEqual({
+    ids: [state.commandBufferIds[1]!],
+    presentAfter: false,
+  })
+  expect(backendState.presentCalls).toEqual([host])
+
+  // The next frame acquires a new back buffer: the old surface view is retired
+  // and destroyed when the new texture is acquired.
+  state.acquired = {
+    textureId: 101,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture2 = context.getCurrentTexture()
+  expect(state.destroyedTextureViews).toEqual([view1Id])
+  const view2 = texture2.createView()
+  const frame2Encoder = device.createCommandEncoder()
+  const frame2Pass = frame2Encoder.beginRenderPass({
+    colorAttachments: [
+      { view: view2, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  frame2Pass.end()
+  const frame2 = frame2Encoder.finish()
+  device.queue.submit([frame2])
+  expect(backendState.presentCalls).toHaveLength(2)
+
+  // Without another getCurrentTexture() since the last present, drawing into the
+  // still-known surface view does not present again.
+  const frame3Encoder = device.createCommandEncoder()
+  const frame3Pass = frame3Encoder.beginRenderPass({
+    colorAttachments: [
+      { view: view2, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  frame3Pass.end()
+  const frame3 = frame3Encoder.finish()
+  device.queue.submit([frame3])
+  expect(backendState.presentCalls).toHaveLength(2)
+  expect(state.submits.map(call => call.presentAfter)).toEqual([false, false, false, false])
+
+  // A backend that cannot present surfaces as a validation error.
+  state.acquired = {
+    textureId: 102,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const view3 = context.getCurrentTexture().createView()
+  const frame4Encoder = device.createCommandEncoder()
+  const frame4Pass = frame4Encoder.beginRenderPass({
+    colorAttachments: [
+      { view: view3, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  frame4Pass.end()
+  const frame4 = frame4Encoder.finish()
+  backendState.presentResult = false
+  expect(() => device.queue.submit([frame4])).toThrow(/nothing to present/)
+})
+
+test('pushErrorScope/popErrorScope map host errors to WebGPU error types', async () => {
+  const { device, state } = setup()
+
+  device.pushErrorScope('validation')
+  expect(state.errorScopesPushed).toEqual(['validation'])
+  const none = await device.popErrorScope()
+  expect(none).toBeNull()
+
+  const cases: [GPUErrorFilter, string, string][] = [
+    ['validation', 'the descriptor is invalid', 'GPUValidationError'],
+    ['out-of-memory', 'the allocation failed', 'GPUOutOfMemoryError'],
+    ['internal', 'the device was lost', 'GPUInternalError'],
+  ]
+  for (const [filter, message, name] of cases) {
+    state.nextError = message
+    device.pushErrorScope(filter)
+    const error = await device.popErrorScope()
+    expect(error).not.toBeNull()
+    expect(error!.name).toBe(name)
+    expect(error!.message).toBe(message)
+  }
+
+  expect(() => device.pushErrorScope('bogus' as GPUErrorFilter)).toThrow(/filter/)
+  await expect(device.popErrorScope()).rejects.toThrow(/no error scope/)
+})

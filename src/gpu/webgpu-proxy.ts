@@ -1062,6 +1062,11 @@ export class GpuDevice implements globalThis.GPUDevice {
     return this.host.isCurrent
   }
 
+  /** Whether `destroy()` was called: every call but `destroy()` then throws. */
+  get isDestroyed(): boolean {
+    return this.destroyed
+  }
+
   destroy(): void {
     if (this.destroyed)
       return
@@ -1271,8 +1276,16 @@ export class GpuAdapter implements globalThis.GPUAdapter {
     return this.device.limits
   }
 
-  /** The device there is (the host opened one already; what is asked for is not made again). */
+  /**
+   * The device there is (the host opened one already; what is asked for is
+   * not made again), unless it is destroyed: a destroyed device is not handed
+   * out again, or a renderer restoring a lost one (`pixi.js` asks the adapter
+   * for a new device on `lost`) would be handed the destroyed one, and ask
+   * again, for as long as it runs.
+   */
   async requestDevice(): Promise<GPUDevice> {
+    if (this.device.isDestroyed)
+      throw new GpuError('GPUAdapter.requestDevice: the device of this adapter is destroyed')
     return this.device
   }
 }

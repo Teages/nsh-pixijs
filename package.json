@@ -11,7 +11,8 @@
     "lint": "eslint",
     "fmt": "eslint --fix",
     "check": "nsh check playground",
-    "test": "nsh test playground"
+    "test": "nsh test playground",
+    "test:visual": "node scripts/pixi-visual/run.mjs"
   },
   "devEngines": {
     "packageManager": {
@@ -30,6 +31,10 @@
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
-    "eslint": "^10.13.0"
+    "@types/pixelmatch": "^7.1.0",
+    "@types/pngjs": "^6.0.5",
+    "eslint": "^10.13.0",
+    "pixelmatch": "^5.3.0",
+    "pngjs": "^7.0.0"
   }
 }

@@ -46,10 +46,21 @@ impl Gpu {
         pollster::block_on(async {
             let instance =
                 wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-            let adapter = instance
+            // The machine's adapter; where none answers (a CI runner's), a
+            // fallback one: Mesa's lavapipe, which renders on the CPU.
+            let adapter = match instance
                 .request_adapter(&wgpu::RequestAdapterOptions::default())
                 .await
-                .expect("a GPU adapter");
+            {
+                Ok(adapter) => adapter,
+                Err(_) => instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        force_fallback_adapter: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("a GPU adapter, neither a default one nor a fallback one"),
+            };
             let device = adapter.request_device(&wgpu::DeviceDescriptor::default());
             Self::with_device(adapter, device.await.expect("a device"))
         })
@@ -67,18 +78,26 @@ impl Gpu {
     }
 }
 
-/// The view's target for a frame (`Rgba8Unorm`), with a buffer to read
-/// it back into.
+/// The view's target for a frame (a `Rgba8Unorm` one, as the tests report
+/// it; a `Bgra8Unorm` one as a macOS view's), with a buffer to read it
+/// back into.
 pub(crate) struct Target {
     pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     staging: wgpu::Buffer,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) format: TextureFormat,
 }
 
 impl Target {
     pub(crate) fn new(gpu: &Gpu, width: u32, height: u32) -> Self {
+        Self::new_in(gpu, width, height, TextureFormat::Rgba8Unorm)
+    }
+
+    /// A target in `format` (`Rgba8Unorm`, or `Bgra8Unorm` as macOS views
+    /// report theirs).
+    pub(crate) fn new_in(gpu: &Gpu, width: u32, height: u32, format: TextureFormat) -> Self {
         let texture = gpu.device.create_texture(&TextureDescriptor {
             label: Some("test target"),
             size: Extent3d {
@@ -89,7 +108,7 @@ impl Target {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
+            format,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
@@ -106,6 +125,7 @@ impl Target {
             staging,
             width,
             height,
+            format,
         }
     }
 
@@ -181,7 +201,7 @@ pub(crate) fn render(
             &gpu.device,
             &gpu.queue,
             &target.view,
-            TextureFormat::Rgba8Unorm,
+            target.format,
             (target.width, target.height),
             1.0,
             Duration::ZERO,
@@ -215,12 +235,18 @@ pub(crate) fn emitted(events: &[GpuEvent]) -> Vec<(String, JsonValue)> {
 }
 
 /// The `ready` event's `(name, data)` for a `width` × `height` target at
-/// scale 1.
-pub(crate) fn ready(width: u32, height: u32) -> (String, JsonValue) {
+/// scale 1 in `format` (`"Rgba8Unorm"`, `"Bgra8Unorm"`).
+pub(crate) fn ready_in(width: u32, height: u32, format: &str) -> (String, JsonValue) {
     (
         "ready".to_owned(),
-        json!({ "width": width, "height": height, "scale": 1.0, "format": "Rgba8Unorm" }),
+        json!({ "width": width, "height": height, "scale": 1.0, "format": format }),
     )
+}
+
+/// The `ready` event's `(name, data)` for a `width` × `height` `Rgba8Unorm`
+/// target at scale 1.
+pub(crate) fn ready(width: u32, height: u32) -> (String, JsonValue) {
+    ready_in(width, height, "Rgba8Unorm")
 }
 
 /// Whether `pixel` is what the triangle's center shows at `phase` in a

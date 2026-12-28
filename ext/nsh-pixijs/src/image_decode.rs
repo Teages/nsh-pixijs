@@ -134,6 +134,14 @@ pub(crate) enum Alpha {
     Unpremultiply,
 }
 
+/// A premultiplied `channel` over `alpha` as straight: divided by the alpha
+/// (rounded, at most 255); a transparent pixel's channel is 0.
+pub(crate) fn unpremultiply(channel: u8, alpha: u8) -> u8 {
+    let scaled = u32::from(channel) * 255 + u32::from(alpha) / 2;
+
+    scaled.checked_div(u32::from(alpha)).unwrap_or(0).min(255) as u8
+}
+
 /// Rows of `data` (straight or premultiplied RGBA8, `size` the image's pixels,
 /// rows from the top) from `src` over `size`, for a texture upload.
 pub(crate) fn copy_rows_from(
@@ -173,6 +181,7 @@ pub(crate) fn copy_rows_from(
                 data[offset + 3],
             ];
             let a = u32::from(pixel[3]);
+            let alpha8 = pixel[3];
             match alpha {
                 Alpha::Keep => {}
                 Alpha::Premultiply => {
@@ -182,8 +191,7 @@ pub(crate) fn copy_rows_from(
                 }
                 Alpha::Unpremultiply => {
                     for channel in &mut pixel[..3] {
-                        let scaled = u32::from(*channel) * 255 + a / 2;
-                        *channel = scaled.checked_div(a).unwrap_or(0).min(255) as u8;
+                        *channel = unpremultiply(*channel, alpha8);
                     }
                 }
             }

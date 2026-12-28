@@ -11,14 +11,14 @@ use std::{
 };
 
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
-use nsh_gpu::{GpuContext, GpuEvent, GpuRenderer};
+use nsh_gpu::{GpuContext, GpuEvent, GpuRenderer, wgpu};
 use serde_json::{Value, json};
 
 use super::WgpuDevice;
 use crate::{
     NativeCanvas2D, NativeImageBitmap, PixiGpuRenderer, PixiSurface,
     surface::SURFACE_ID,
-    test_support::{Gpu, Target, emitted, ready, render, spy},
+    test_support::{Gpu, Target, emitted, ready, ready_in, render, spy},
 };
 
 /// A surface bound to a prepared renderer (so its device is published and
@@ -117,15 +117,21 @@ fn quad_resources(device: &mut WgpuDevice) -> Quad {
             json!({ "flipY": false, "premultipliedAlpha": false }).to_string(),
         )
         .expect("the image is copied into the texture");
-    quad_for_texture(device, texture, false)
+    quad_for_texture(device, texture, false, "rgba8unorm")
 }
 
 /// A quad covering the surface, sampling texture `texture` (its top left
 /// at the top left of the surface), blended as straight alpha, or as
 /// premultiplied (`premultiplied`: PixiJS's text textures) with `one` /
-/// `one-minus-src-alpha`: the view, sampler, buffers, shader, layouts, bind
+/// `one-minus-src-alpha`, rendering into a `format` target (`"rgba8unorm"`,
+/// `"bgra8unorm"`): the view, sampler, buffers, shader, layouts, bind
 /// group and pipeline, as [`Quad`].
-fn quad_for_texture(device: &mut WgpuDevice, texture: u32, premultiplied: bool) -> Quad {
+fn quad_for_texture(
+    device: &mut WgpuDevice,
+    texture: u32,
+    premultiplied: bool,
+    format: &str,
+) -> Quad {
     let view = device.create_texture_view(texture, None).expect("the view");
     let sampler = device
         .create_sampler(json!({ "magFilter": "nearest", "minFilter": "nearest" }).to_string())
@@ -207,7 +213,7 @@ fn quad_for_texture(device: &mut WgpuDevice, texture: u32, premultiplied: bool) 
                     "module": module,
                     "entryPoint": "fs",
                     "targets": [{
-                        "format": "rgba8unorm",
+                        "format": format,
                         "blend": {
                             "color": {
                                 "srcFactor": if premultiplied { "one" } else { "src-alpha" },
@@ -494,7 +500,7 @@ fn a_canvas_of_text_is_uploaded_upright_and_undarkened() {
             json!({ "flipY": false, "premultipliedAlpha": true }).to_string(),
         )
         .expect("the canvas is copied into the texture");
-    let quad = quad_for_texture(&mut device, texture, true);
+    let quad = quad_for_texture(&mut device, texture, true, "rgba8unorm");
     let back_buffer = texture_id(&acquire(&mut device));
     let back = device
         .create_texture_view(back_buffer, None)
@@ -1276,4 +1282,276 @@ fn a_render_bundle_from_the_ts_descriptor_draws_into_the_surface() {
         clear_as_pixels(clear),
         "the clear, under no alpha"
     );
+}
+
+// --- Reading a surface back -------------------------------------------------------------------
+
+/// The pixel at `(x, y)` of the 2 × 2 texture stretched over a surface of
+/// `size` (nearest: a quadrant a texel), over the clear `under`: the image's
+/// top row on top, its left column on the left, and the clear under the
+/// texel with no alpha.
+fn stretched_pixel(size: (u32, u32), x: u32, y: u32, under: [u8; 4]) -> [u8; 4] {
+    match (x < size.0 / 2, y < size.1 / 2) {
+        (true, true) => [255, 0, 0, 255],
+        (false, true) => [0, 255, 0, 255],
+        (true, false) => [0, 0, 255, 255],
+        (false, false) => under,
+    }
+}
+
+#[test]
+fn a_headless_surface_is_ready_at_once_and_reads_back_the_frames_presented_into_it() {
+    let surface = PixiSurface::new_headless(128, 128, None).expect("a headless surface");
+    // Ready at once, with no view: the target is the size asked, in
+    // `Rgba8Unorm` at scale 1, on the headless device (generation 1).
+    assert!(surface.is_ready());
+    assert_eq!(
+        (surface.width(), surface.height(), surface.format()),
+        (128, 128, "Rgba8Unorm".to_owned())
+    );
+    assert_eq!(surface.webgpu_format(), "rgba8unorm");
+    assert_eq!(surface.scale(), 1.0);
+    assert_eq!(surface.device_generation(), 1);
+    assert_eq!(
+        (surface.presented_width(), surface.presented_height()),
+        (0, 0)
+    );
+
+    let mut device = WgpuDevice::new(&surface).expect("the surface's device");
+    assert!(device.is_current());
+    assert_eq!(device.preferred_format(), "rgba8unorm");
+    // Nothing was presented yet: there is no frame to read.
+    let none = device
+        .readback_rgba(None)
+        .expect_err("nothing was presented");
+    assert!(none.contains("nothing was presented"), "{none}");
+
+    // A frame: the 2 × 2 texture over the whole surface, a quadrant a texel
+    // (a row of 128 pixels is 512 bytes: a multiple of the copy's alignment).
+    let quad = quad_resources(&mut device);
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    let back = texture_id(&acquire(&mut device));
+    let view = device
+        .create_texture_view(back, None)
+        .expect("the back buffer's view");
+    let command = quad_frame(&mut device, &quad, view, (128, 128), clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    assert_eq!(
+        (surface.submitted_frames(), surface.presented_frames()),
+        (1, 0)
+    );
+    assert_eq!(
+        (surface.presented_width(), surface.presented_height()),
+        (128, 128)
+    );
+
+    // Every pixel exactly: upright, the texture's quadrants, the clear
+    // under the texel with no alpha; 128 × 128 × 4 bytes, no padding.
+    let rgba = device.readback_rgba(None).expect("read back");
+    assert_eq!(rgba.len(), 128 * 128 * 4);
+    let under = clear_as_pixels(clear);
+    for y in 0..128 {
+        for x in 0..128 {
+            assert_eq!(
+                Target::pixel(&rgba, 128, x, y),
+                stretched_pixel((128, 128), x, y, under),
+                "({x}, {y})"
+            );
+        }
+    }
+    // Opaque: the premultiplied buffer is its own straight form, and the
+    // two ways to read it agree (the default unpremultiplies).
+    assert_eq!(device.readback_rgba(Some(false)).expect("raw"), rgba);
+    assert_eq!(device.readback_rgba(Some(true)).expect("straight"), rgba);
+
+    // A frame over a half-transparent clear (channels exactly representable
+    // in 8 bits): the buffer holds it premultiplied, and the straight reading
+    // divides by the alpha (255 where that runs past the range).
+    let clear = [51.0 / 255.0, 102.0 / 255.0, 153.0 / 255.0, 128.0 / 255.0];
+    let back = texture_id(&acquire(&mut device));
+    let view = device
+        .create_texture_view(back, None)
+        .expect("the back buffer's view");
+    let command = quad_frame(&mut device, &quad, view, (128, 128), clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    let raw = device.readback_rgba(Some(false)).expect("raw");
+    assert_eq!(Target::pixel(&raw, 128, 96, 96), [51, 102, 153, 128]);
+    assert_eq!(Target::pixel(&raw, 128, 32, 32), [255, 0, 0, 255]);
+    let straight = device.readback_rgba(None).expect("straight");
+    assert_eq!(Target::pixel(&straight, 128, 96, 96), [102, 203, 255, 128]);
+    assert_eq!(Target::pixel(&straight, 128, 32, 32), [255, 0, 0, 255]);
+    assert_eq!(straight.len(), 128 * 128 * 4);
+}
+
+#[test]
+fn a_headless_surface_reads_back_a_width_that_is_not_a_multiple_of_256_without_padding() {
+    let (width, height) = (100u32, 75u32);
+    let surface = PixiSurface::new_headless(width, height, Some(2.0)).expect("a headless surface");
+    assert_eq!(
+        (surface.width(), surface.height(), surface.scale()),
+        (100, 75, 2.0)
+    );
+    assert_eq!(surface.format(), "Rgba8Unorm");
+    let mut device = WgpuDevice::new(&surface).expect("the surface's device");
+    let quad = quad_resources(&mut device);
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    let acquired = acquire(&mut device);
+    assert_eq!(
+        (
+            acquired["width"].as_u64(),
+            acquired["height"].as_u64(),
+            acquired["format"].as_str(),
+        ),
+        (Some(100), Some(75), Some("rgba8unorm"))
+    );
+    let view = device
+        .create_texture_view(texture_id(&acquired), None)
+        .expect("the back buffer's view");
+    let command = quad_frame(&mut device, &quad, view, (width, height), clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+
+    // A row of 100 pixels is 400 bytes: the copy pads it to 512, and the
+    // readback strips that, so the frame is exactly 100 × 75 × 4 bytes, tight.
+    let rgba = device.readback_rgba(None).expect("read back");
+    assert_eq!(
+        rgba.len(),
+        (width * height * 4) as usize,
+        "tight rows: 100 × 75 × 4"
+    );
+    assert_eq!(
+        (surface.presented_width(), surface.presented_height()),
+        (100, 75)
+    );
+    let under = clear_as_pixels(clear);
+    for y in 0..height {
+        // Row 37's pixel centers sit exactly between the texture's two rows
+        // of texels (37.5 / 75 = 0.5): a tie the sampler breaks either way.
+        // Every other pixel is exact, the last row and column included: with
+        // the padding left in, the rows would shift 112 bytes each.
+        if y == 37 {
+            continue;
+        }
+        for x in 0..width {
+            assert_eq!(
+                Target::pixel(&rgba, width, x, y),
+                stretched_pixel((width, height), x, y, under),
+                "({x}, {y})"
+            );
+        }
+    }
+    assert_eq!(
+        Target::pixel(&rgba, width, 99, 74),
+        under,
+        "the last pixel of the last row"
+    );
+    assert_eq!(Target::pixel(&rgba, width, 49, 74), [0, 0, 255, 255]);
+    assert_eq!(Target::pixel(&rgba, width, 99, 0), [0, 255, 0, 255]);
+
+    // Resized: the device stays, the next frame is of the new size, and
+    // until then the last frame is what is read back, in its own size.
+    surface.resize_headless(64, 32, None).expect("resized");
+    assert!(device.is_current());
+    assert_eq!(
+        (surface.width(), surface.height(), surface.scale()),
+        (64, 32, 1.0)
+    );
+    assert_eq!(
+        device.readback_rgba(None).expect("the last frame").len(),
+        100 * 75 * 4
+    );
+    let acquired = acquire(&mut device);
+    assert_eq!(
+        (acquired["width"].as_u64(), acquired["height"].as_u64()),
+        (Some(64), Some(32))
+    );
+    let view = device
+        .create_texture_view(texture_id(&acquired), None)
+        .expect("the back buffer's view");
+    let command = quad_frame(&mut device, &quad, view, (64, 32), clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    let rgba = device.readback_rgba(None).expect("read back");
+    assert_eq!(rgba.len(), 64 * 32 * 4);
+    assert_eq!(
+        (surface.presented_width(), surface.presented_height()),
+        (64, 32)
+    );
+    for y in 0..32 {
+        for x in 0..64 {
+            assert_eq!(
+                Target::pixel(&rgba, 64, x, y),
+                stretched_pixel((64, 32), x, y, under),
+                "({x}, {y})"
+            );
+        }
+    }
+    // An empty size or a scale that is not a positive number is refused.
+    assert!(surface.resize_headless(0, 10, None).is_err());
+    assert!(surface.resize_headless(10, 10, Some(f64::NAN)).is_err());
+    assert!(surface.resize_headless(10, 10, Some(0.0)).is_err());
+    assert_eq!((surface.width(), surface.height()), (64, 32));
+    assert!(PixiSurface::new_headless(10, 0, None).is_err());
+}
+
+#[test]
+fn a_surface_shown_by_a_bgra_view_reads_back_as_rgba() {
+    let gpu = Gpu::new();
+    let surface = PixiSurface::new();
+    let (_woken, waker) = spy();
+    let mut renderer = PixiGpuRenderer::new();
+    renderer.prepare(&GpuContext::new(&gpu.device, &gpu.queue).with_waker(waker));
+    renderer.set_prop(SURFACE_ID, Some(&json!(surface.id())));
+    // The target macOS's views report: `Bgra8Unorm`.
+    let target = Target::new_in(&gpu, 256, 256, wgpu::TextureFormat::Bgra8Unorm);
+    let mut events = Vec::new();
+    render(&mut renderer, &gpu, &target, &mut events);
+    assert_eq!(emitted(&events), vec![ready_in(256, 256, "Bgra8Unorm")]);
+    assert_eq!(surface.webgpu_format(), "bgra8unorm");
+    assert!(surface.is_ready());
+
+    let mut device = WgpuDevice::new(&surface).expect("the surface's device");
+    assert_eq!(device.preferred_format(), "bgra8unorm");
+    let quad = quad_resources(&mut device);
+    // The quad's pipeline renders into the surface's own format.
+    let quad = quad_for_texture(&mut device, quad.texture, false, "bgra8unorm");
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    let acquired = acquire(&mut device);
+    assert_eq!(acquired["format"].as_str(), Some("bgra8unorm"));
+    let view = device
+        .create_texture_view(texture_id(&acquired), None)
+        .expect("the back buffer's view");
+    let command = quad_frame(&mut device, &quad, view, (256, 256), clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    // The view blits the frame into its target too.
+    render(&mut renderer, &gpu, &target, &mut events);
+    assert_eq!(surface.presented_frames(), 1);
+
+    // The readback is RGBA whatever the surface's order: the texture's
+    // quadrants, the clear under the texel with no alpha.
+    let rgba = device.readback_rgba(None).expect("read back");
+    assert_eq!(rgba.len(), 256 * 256 * 4);
+    assert_eq!(Target::pixel(&rgba, 256, 64, 64), [255, 0, 0, 255]);
+    assert_eq!(Target::pixel(&rgba, 256, 192, 64), [0, 255, 0, 255]);
+    assert_eq!(Target::pixel(&rgba, 256, 64, 192), [0, 0, 255, 255]);
+    assert_eq!(Target::pixel(&rgba, 256, 192, 192), clear_as_pixels(clear));
+    // What the view's target holds is the same frame in BGRA: the readback
+    // is it with the byte order undone, pixel for pixel.
+    let shown = target.read(&gpu);
+    for i in (0..shown.len()).step_by(4) {
+        assert_eq!(
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]],
+            [shown[i + 2], shown[i + 1], shown[i], shown[i + 3]],
+            "pixel {}",
+            i / 4
+        );
+    }
 }
