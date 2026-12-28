@@ -1,0 +1,1279 @@
+//! The `wgpu` bridge on a real device (Metal on macOS): a PixiJS-style
+//! frame through it, from the surface's back buffer to the view's target,
+//! and what it refuses before `wgpu` sees it.
+
+use std::{
+    io::Cursor,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use nsh_gpu::{GpuContext, GpuEvent, GpuRenderer};
+use serde_json::{Value, json};
+
+use super::WgpuDevice;
+use crate::{
+    NativeCanvas2D, NativeImageBitmap, PixiGpuRenderer, PixiSurface,
+    surface::SURFACE_ID,
+    test_support::{Gpu, Target, emitted, ready, render, spy},
+};
+
+/// A surface bound to a prepared renderer (so its device is published and
+/// its waker spied): the surface, the renderer, the waker's flag, and the
+/// `WgpuDevice` of the surface.
+fn surface_renderer_device(
+    gpu: &Gpu,
+) -> (PixiSurface, PixiGpuRenderer, Arc<AtomicBool>, WgpuDevice) {
+    let surface = PixiSurface::new();
+    let (woken, waker) = spy();
+    let mut renderer = PixiGpuRenderer::new();
+    renderer.prepare(&GpuContext::new(&gpu.device, &gpu.queue).with_waker(waker));
+    renderer.set_prop(SURFACE_ID, Some(&json!(surface.id())));
+    let device = WgpuDevice::new(&surface).expect("the surface's device");
+    (surface, renderer, woken, device)
+}
+
+/// The view reports a 256 × 256 `Rgba8Unorm` target to the surface: the
+/// target, and the renderer's events so far (the one `ready`).
+fn report_target(renderer: &mut PixiGpuRenderer, gpu: &Gpu) -> (Target, Vec<GpuEvent>) {
+    let target = Target::new(gpu, 256, 256);
+    let mut events = Vec::new();
+    render(renderer, gpu, &target, &mut events);
+    assert_eq!(emitted(&events), vec![ready(256, 256)]);
+    (target, events)
+}
+
+/// A 2 × 2 PNG of four texels, top row red then green, bottom row blue
+/// then white with no alpha (a transparent texel, to show the blend keeps
+/// the clear color under it).
+fn two_by_two_png() -> Vec<u8> {
+    let image = RgbaImage::from_fn(2, 2, |x, y| match (x, y) {
+        (0, 0) => image::Rgba([255, 0, 0, 255]),
+        (1, 0) => image::Rgba([0, 255, 0, 255]),
+        (0, 1) => image::Rgba([0, 0, 255, 255]),
+        _ => image::Rgba([255, 255, 255, 0]),
+    });
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut Cursor::new(&mut png))
+        .write_image(image.as_raw(), 2, 2, ExtendedColorType::Rgba8)
+        .expect("a PNG");
+    png
+}
+
+/// A quad covering the surface, with the texture's top left at the top
+/// left of the surface: positions in clip space, then the uv of each.
+const QUAD_WGSL: &str = r#"
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+
+struct Out {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> Out {
+    var out: Out;
+    out.pos = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = uv;
+    return out;
+}
+
+@fragment
+fn fs(in: Out) -> @location(0) vec4<f32> {
+    return textureSample(source, samp, in.uv);
+}
+"#;
+
+/// `values` as the bytes a `writeBuffer` takes.
+fn bytes_of(values: &[f32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_ne_bytes())
+        .collect()
+}
+
+/// What a frame of the textured quad needs: the texture of the PNG (copied
+/// in through a `NativeImageBitmap`), its view, a sampler, the vertex and
+/// index buffers (`mappedAtCreation` in TS, written with `writeBuffer`),
+/// the shader module, the bind group layout, the bind group and the
+/// pipeline (alpha blended, an explicit layout): their ids, in that order.
+fn quad_resources(device: &mut WgpuDevice) -> Quad {
+    let texture = device
+        .create_texture(
+            json!({ "size": [2, 2], "format": "rgba8unorm", "usage": 0x06, "label": "png" })
+                .to_string(),
+        )
+        .expect("the texture");
+    let bitmap = NativeImageBitmap::new(two_by_two_png()).expect("the PNG decodes");
+    assert_eq!((bitmap.width(), bitmap.height()), (2, 2));
+    device
+        .copy_image_bitmap_to_texture(
+            &bitmap,
+            json!({ "texture": texture, "origin": [0, 0, 0] }).to_string(),
+            json!({ "flipY": false, "premultipliedAlpha": false }).to_string(),
+        )
+        .expect("the image is copied into the texture");
+    quad_for_texture(device, texture, false)
+}
+
+/// A quad covering the surface, sampling texture `texture` (its top left
+/// at the top left of the surface), blended as straight alpha, or as
+/// premultiplied (`premultiplied`: PixiJS's text textures) with `one` /
+/// `one-minus-src-alpha`: the view, sampler, buffers, shader, layouts, bind
+/// group and pipeline, as [`Quad`].
+fn quad_for_texture(device: &mut WgpuDevice, texture: u32, premultiplied: bool) -> Quad {
+    let view = device.create_texture_view(texture, None).expect("the view");
+    let sampler = device
+        .create_sampler(json!({ "magFilter": "nearest", "minFilter": "nearest" }).to_string())
+        .expect("the sampler");
+    let vertex_buffer = device
+        .create_buffer(64, 0x20, true, Some("quad vertices".to_owned()))
+        .expect("the vertex buffer: COPY_DST is added for mappedAtCreation");
+    device
+        .write_buffer(
+            vertex_buffer,
+            0,
+            bytes_of(&[
+                -1.0, -1.0, 0.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0,
+            ]),
+        )
+        .expect("the vertices are written");
+    let index_buffer = device
+        .create_buffer(12, 0x10, true, Some("quad indices".to_owned()))
+        .expect("the index buffer");
+    device
+        .write_buffer(
+            index_buffer,
+            0,
+            [0u16, 1, 2, 0, 2, 3]
+                .into_iter()
+                .flat_map(|i| i.to_ne_bytes())
+                .collect(),
+        )
+        .expect("the indices are written");
+    let module = device
+        .create_shader_module(QUAD_WGSL.to_owned(), Some("textured quad".to_owned()))
+        .expect("the shader module");
+    let layout = device
+        .create_bind_group_layout(
+            json!({
+                "label": "quad",
+                "entries": [
+                    { "binding": 0, "visibility": 2, "texture": { "sampleType": "float" } },
+                    { "binding": 1, "visibility": 2, "sampler": { "type": "filtering" } },
+                ],
+            })
+            .to_string(),
+        )
+        .expect("the bind group layout");
+    let pipeline_layout = device
+        .create_pipeline_layout(json!({ "bindGroupLayouts": [layout] }).to_string())
+        .expect("the pipeline layout");
+    let bind_group = device
+        .create_bind_group(
+            json!({
+                "layout": layout,
+                "entries": [
+                    { "binding": 0, "resource": { "textureView": view } },
+                    { "binding": 1, "resource": { "sampler": sampler } },
+                ],
+            })
+            .to_string(),
+        )
+        .expect("the bind group");
+    let pipeline = device
+        .create_render_pipeline(
+            json!({
+                "label": "textured quad",
+                "layout": pipeline_layout,
+                "vertex": {
+                    "module": module,
+                    "entryPoint": "vs",
+                    "buffers": [{
+                        "arrayStride": 16,
+                        "stepMode": "vertex",
+                        "attributes": [
+                            { "shaderLocation": 0, "offset": 0, "format": "float32x2" },
+                            { "shaderLocation": 1, "offset": 8, "format": "float32x2" },
+                        ],
+                    }],
+                },
+                "primitive": { "topology": "triangle-list", "cullMode": "none" },
+                "fragment": {
+                    "module": module,
+                    "entryPoint": "fs",
+                    "targets": [{
+                        "format": "rgba8unorm",
+                        "blend": {
+                            "color": {
+                                "srcFactor": if premultiplied { "one" } else { "src-alpha" },
+                                "dstFactor": "one-minus-src-alpha",
+                            },
+                            "alpha": { "srcFactor": "one", "dstFactor": "one-minus-src-alpha" },
+                        },
+                        "writeMask": 15,
+                    }],
+                },
+            })
+            .to_string(),
+        )
+        .expect("the render pipeline");
+    // The pipeline's layout is had back, as PixiJS's mipmap generator asks.
+    let again = device
+        .render_pipeline_get_bind_group_layout(pipeline, 0)
+        .expect("the layout at 0");
+    assert!(
+        device
+            .render_pipeline_get_bind_group_layout(pipeline, 1)
+            .is_err()
+    );
+    assert_ne!(again, layout);
+    Quad {
+        texture,
+        vertex_buffer,
+        index_buffer,
+        bind_group,
+        pipeline,
+        layout,
+    }
+}
+
+/// The ids of a frame of the textured quad.
+struct Quad {
+    texture: u32,
+    vertex_buffer: u32,
+    index_buffer: u32,
+    bind_group: u32,
+    pipeline: u32,
+    layout: u32,
+}
+
+/// A command buffer drawing the textured quad over the whole of a
+/// `size` back buffer view `back_view`, cleared to `clear` (whose channels
+/// are exactly representable in 8 bits).
+fn quad_frame(
+    device: &mut WgpuDevice,
+    quad: &Quad,
+    back_view: u32,
+    size: (u32, u32),
+    clear: [f64; 4],
+) -> Result<u32, String> {
+    let ops = json!([{
+        "op": "beginRenderPass",
+        "label": "the quad",
+        "colorAttachments": [{
+            "viewId": back_view,
+            "loadOp": "clear",
+            "storeOp": "store",
+            "clearValue": { "r": clear[0], "g": clear[1], "b": clear[2], "a": clear[3] },
+        }],
+        "ops": [
+            { "op": "setPipeline", "pipeline": quad.pipeline },
+            { "op": "setBindGroup", "index": 0, "bindGroup": quad.bind_group, "dynamicOffsets": [] },
+            { "op": "setVertexBuffer", "slot": 0, "buffer": quad.vertex_buffer },
+            { "op": "setIndexBuffer", "buffer": quad.index_buffer, "format": "uint16" },
+            { "op": "setViewport", "x": 0.0, "y": 0.0, "width": size.0 as f32, "height": size.1 as f32 },
+            { "op": "setScissorRect", "x": 0, "y": 0, "width": size.0, "height": size.1 },
+            { "op": "setStencilReference", "reference": 0 },
+            { "op": "drawIndexed", "indexCount": 6 },
+        ],
+    }])
+    .to_string();
+    device.finish_command_encoder(ops)
+}
+
+/// `clear` as the RGBA the 8-bit target shows it as.
+fn clear_as_pixels(clear: [f64; 4]) -> [u8; 4] {
+    let mut pixels = [0u8; 4];
+    for (channel, value) in pixels.iter_mut().zip(clear) {
+        *channel = (value * 255.0).round() as u8;
+    }
+    pixels
+}
+
+/// `acquireSurfaceTexture`, parsed.
+fn acquire(device: &mut WgpuDevice) -> Value {
+    serde_json::from_str(&device.acquire_surface_texture().expect("the back buffer")).expect("JSON")
+}
+
+/// A `textureId` of `acquire`'s JSON.
+fn texture_id(acquired: &Value) -> u32 {
+    acquired["textureId"].as_u64().expect("a texture id") as u32
+}
+
+#[test]
+fn a_pixi_style_frame_is_drawn_into_the_surface_and_blitted_into_the_target() {
+    let gpu = Gpu::new();
+    let (surface, mut renderer, woken, mut device) = surface_renderer_device(&gpu);
+    let (target, mut events) = report_target(&mut renderer, &gpu);
+
+    // The device is the view's, for this surface, and knows the target.
+    assert!(device.is_current());
+    assert_eq!(device.surface_id(), surface.id());
+    assert_eq!(device.device_generation(), surface.device_generation());
+    assert_eq!(device.preferred_format(), "rgba8unorm");
+    let limits: Value = serde_json::from_str(&device.limits_json()).expect("JSON");
+    assert!(limits["maxTextureDimension2D"].as_u64().expect("a limit") >= 8192);
+    let features: Value = serde_json::from_str(&device.features_json()).expect("JSON");
+    assert!(features.is_array());
+
+    // The frame's resources, and the back buffer to draw it into, whose
+    // view `createTextureView` makes from the acquired texture's id.
+    let quad = quad_resources(&mut device);
+    let first = acquire(&mut device);
+    assert_eq!(
+        (
+            first["width"].as_u64(),
+            first["height"].as_u64(),
+            first["format"].as_str()
+        ),
+        (Some(256), Some(256), Some("rgba8unorm"))
+    );
+    let first_back = texture_id(&first);
+    let first_texture = device.textures.get(first_back).expect("known").raw.clone();
+    let first_view = device
+        .create_texture_view(first_back, None)
+        .expect("the back buffer's view");
+
+    // Encoded, then submitted with the present: the view is woken, and the
+    // surface counts the frame.
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    let command = quad_frame(&mut device, &quad, first_view, (256, 256), clear).expect("encoded");
+    assert!(!woken.load(Ordering::SeqCst));
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    assert!(woken.load(Ordering::SeqCst));
+    assert_eq!(
+        (surface.submitted_frames(), surface.presented_frames()),
+        (1, 0)
+    );
+    // A command buffer is submitted once.
+    assert!(device.submit(vec![command], false).is_err());
+
+    // The view's renderer blits it upright: the 2 × 2 texture fills the
+    // surface a quadrant a texel (nearest), the image's top row on top, as
+    // the view shows it; under the texel with no alpha the clear color
+    // stays, and everywhere else is the texel's.
+    render(&mut renderer, &gpu, &target, &mut events);
+    assert_eq!(events.len(), 1, "no other `ready`");
+    assert_eq!(surface.presented_frames(), 1);
+    let pixels = target.read(&gpu);
+    assert_eq!(
+        Target::pixel(&pixels, 256, 64, 64),
+        [255, 0, 0, 255],
+        "top left"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 256, 192, 64),
+        [0, 255, 0, 255],
+        "top right"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 256, 64, 192),
+        [0, 0, 255, 255],
+        "bottom left"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 256, 192, 192),
+        clear_as_pixels(clear),
+        "the clear, under no alpha"
+    );
+
+    // The next frame goes into the other buffer, over another clear, and
+    // the one after into the first again: two buffers, alternating.
+    let second = acquire(&mut device);
+    let second_back = texture_id(&second);
+    let second_texture = device.textures.get(second_back).expect("known").raw.clone();
+    assert!(!Arc::ptr_eq(&first_texture, &second_texture));
+    let second_view = device
+        .create_texture_view(second_back, None)
+        .expect("a view");
+    let other_clear = [0.6, 0.4, 0.2, 1.0];
+    let command =
+        quad_frame(&mut device, &quad, second_view, (256, 256), other_clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    render(&mut renderer, &gpu, &target, &mut events);
+    assert_eq!(
+        (surface.submitted_frames(), surface.presented_frames()),
+        (2, 2)
+    );
+    let pixels = target.read(&gpu);
+    assert_eq!(Target::pixel(&pixels, 256, 192, 64), [0, 255, 0, 255]);
+    assert_eq!(
+        Target::pixel(&pixels, 256, 192, 192),
+        clear_as_pixels(other_clear),
+        "the new frame, with its clear"
+    );
+    let third_back = texture_id(&acquire(&mut device));
+    let third_texture = device.textures.get(third_back).expect("known").raw.clone();
+    assert!(Arc::ptr_eq(&first_texture, &third_texture));
+    // Acquiring again before a present gives the same buffer.
+    assert_eq!(texture_id(&acquire(&mut device)), third_back);
+
+    // Destroying the surface's texture only forgets it: the surface keeps
+    // its buffers, and the frame shown stays (blitted again by the next
+    // frame of the view).
+    device.destroy_texture(third_back);
+    assert!(device.create_texture_view(third_back, None).is_err());
+    render(&mut renderer, &gpu, &target, &mut events);
+    assert_eq!(surface.presented_frames(), 3);
+    assert_eq!(
+        Target::pixel(&target.read(&gpu), 256, 64, 64),
+        [255, 0, 0, 255]
+    );
+    // What was destroyed is gone by id; what was not stays.
+    device.destroy_texture_view(second_view);
+    assert!(
+        device
+            .create_bind_group(
+                json!({
+                    "layout": quad.layout,
+                    "entries": [{ "binding": 0, "resource": { "textureView": second_view } }],
+                })
+                .to_string(),
+            )
+            .is_err()
+    );
+    device.destroy_buffer(quad.vertex_buffer);
+    assert!(
+        device
+            .write_buffer(quad.vertex_buffer, 0, vec![0; 4])
+            .is_err()
+    );
+    assert!(
+        device
+            .write_buffer(quad.index_buffer, 0, vec![0; 4])
+            .is_ok()
+    );
+    device.destroy_texture(quad.texture);
+}
+
+/// Text drawn in Rust on a `NativeCanvas2D`, uploaded with
+/// `copyCanvas2dToTexture` (PixiJS's `premultipliedAlpha: true`), drawn over
+/// the surface as PixiJS blends a text texture, and blitted: every canvas
+/// pixel shows as itself over the clear, upright, and the opaque red text is
+/// exactly red (a second premultiplication would make it `(191, 127, 127)`
+/// where the clear shows through a half-transparent red).
+#[test]
+fn a_canvas_of_text_is_uploaded_upright_and_undarkened() {
+    let gpu = Gpu::new();
+    let (_surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let (target, mut events) = report_target(&mut renderer, &gpu);
+
+    // A 256 × 256 canvas, the surface's size (so a texel is a pixel): a red
+    // `L` (a narrow stem above a wide foot, to tell top from bottom), a
+    // half-transparent red band under it, an opaque green corner.
+    let mut canvas = NativeCanvas2D::new(256, 256);
+    canvas.set_font("120px Arial".to_owned());
+    canvas.set_fill_color("red".to_owned());
+    canvas.fill_text("L".to_owned(), 20.0, 160.0);
+    canvas.set_fill_color("rgba(255, 0, 0, 0.5)".to_owned());
+    canvas.fill_rect(0.0, 200.0, 256.0, 20.0);
+    canvas.set_fill_color("#00ff00".to_owned());
+    canvas.fill_rect(240.0, 0.0, 16.0, 16.0);
+    let drawn = canvas.rgba();
+    assert_eq!(drawn.len(), 256 * 256 * 4);
+
+    let texture = device
+        .create_texture(
+            json!({ "size": [256, 256], "format": "rgba8unorm", "usage": 0x06, "label": "text" })
+                .to_string(),
+        )
+        .expect("the texture");
+    device
+        .copy_canvas_2d_to_texture(
+            &canvas,
+            json!({ "texture": texture, "origin": [0, 0, 0] }).to_string(),
+            json!({ "flipY": false, "premultipliedAlpha": true }).to_string(),
+        )
+        .expect("the canvas is copied into the texture");
+    let quad = quad_for_texture(&mut device, texture, true);
+    let back_buffer = texture_id(&acquire(&mut device));
+    let back = device
+        .create_texture_view(back_buffer, None)
+        .expect("the back buffer's view");
+    let clear = [1.0, 1.0, 1.0, 1.0];
+    let command = quad_frame(&mut device, &quad, back, (256, 256), clear).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    render(&mut renderer, &gpu, &target, &mut events);
+    let shown = target.read(&gpu);
+
+    // 1:1 and nearest: each canvas pixel, premultiplied, over the white clear.
+    let mut mismatches = 0;
+    for y in 0..256 {
+        for x in 0..256 {
+            let [r, g, b, a] = Target::pixel(&drawn, 256, x, y);
+            let over_white = |channel: u8| -> u8 {
+                ((u32::from(channel) * u32::from(a) + 127) / 255 + u32::from(255 - a)) as u8
+            };
+            let expected = [over_white(r), over_white(g), over_white(b)];
+            let got = Target::pixel(&shown, 256, x, y);
+            if got[3] != 255
+                || got[..3]
+                    .iter()
+                    .zip(expected)
+                    .any(|(&c, e)| c.abs_diff(e) > 1)
+            {
+                mismatches += 1;
+                assert!(mismatches <= 3, "({x}, {y}): {got:?}, not {expected:?}");
+            }
+        }
+    }
+    assert_eq!(mismatches, 0);
+
+    // The text is exactly red (at the middle of its stem), and the half-red band
+    // pink: no double premultiplication.
+    let red_span = |pixels: &[u8], y: u32| -> (u32, u32) {
+        let xs: Vec<u32> = (0..256u32)
+            .filter(|&x| Target::pixel(pixels, 256, x, y)[..3] == [255, 0, 0])
+            .collect();
+        (
+            xs.first().copied().unwrap_or(0),
+            xs.last().copied().unwrap_or(0),
+        )
+    };
+    let stem = red_span(&drawn, 100);
+    assert!(stem.1 > stem.0, "a stem at y = 100: {stem:?}");
+    assert_eq!(
+        Target::pixel(&shown, 256, (stem.0 + stem.1) / 2, 100),
+        [255, 0, 0, 255],
+        "the stem"
+    );
+    assert_eq!(
+        Target::pixel(&shown, 256, 247, 7),
+        [0, 255, 0, 255],
+        "the corner"
+    );
+    let band = Target::pixel(&shown, 256, 128, 210);
+    assert_eq!(band, [255, 127, 127, 255], "a half-red over white");
+    assert_eq!(Target::pixel(&drawn, 256, 128, 210), [255, 0, 0, 128]);
+
+    // Upright: the `L`'s foot is its widest row, at the bottom of its ink; above
+    // it the stem is narrow, as it is at the top.
+    let (top, bottom) = (74u32, 160u32);
+    let foot = red_span(&shown, bottom - 4);
+    assert!(foot.1 - foot.0 > 50, "the foot is wide: {foot:?}");
+    let stem = red_span(&shown, (top + bottom) / 2);
+    assert!(
+        stem.1 - stem.0 < 30 && stem.1 > stem.0,
+        "the stem is narrow: {stem:?}"
+    );
+    let upper = red_span(&shown, top + 4);
+    assert!(upper.1 - upper.0 < 30, "narrow again at the top: {upper:?}");
+    assert!(
+        red_span(&shown, top - 2) == (0, 0),
+        "nothing above the cap height"
+    );
+}
+
+#[test]
+fn a_resized_view_gives_the_bridge_a_new_back_buffer_in_its_size() {
+    let gpu = Gpu::new();
+    let (surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let (small, mut events) = report_target(&mut renderer, &gpu);
+    let quad = quad_resources(&mut device);
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    let back = texture_id(&acquire(&mut device));
+    let view = device.create_texture_view(back, None).unwrap();
+    let command = quad_frame(&mut device, &quad, view, (256, 256), clear).expect("encoded");
+    device.submit(vec![command], true).expect("presented");
+    render(&mut renderer, &gpu, &small, &mut events);
+    assert_eq!(surface.presented_frames(), 1);
+
+    // The view grows: the last frame is shown stretched until the next one.
+    let large = Target::new(&gpu, 512, 128);
+    render(&mut renderer, &gpu, &large, &mut events);
+    assert_eq!(emitted(&events), vec![ready(256, 256), ready(512, 128)]);
+    assert_eq!(
+        (surface.width(), surface.height(), surface.scale()),
+        (512, 128, 1.0)
+    );
+    let pixels = large.read(&gpu);
+    assert_eq!(
+        surface.presented_frames(),
+        2,
+        "the stretched frame, blitted"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 512, 128, 32),
+        [255, 0, 0, 255],
+        "stretched"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 512, 384, 96),
+        clear_as_pixels(clear),
+        "stretched, under no alpha"
+    );
+
+    // The back buffer is made again for the new size, and the frame drawn
+    // into it is the new one (another clear tells it apart).
+    let acquired = acquire(&mut device);
+    assert_eq!(
+        (acquired["width"].as_u64(), acquired["height"].as_u64()),
+        (Some(512), Some(128))
+    );
+    let view = device
+        .create_texture_view(texture_id(&acquired), None)
+        .unwrap();
+    let other_clear = [0.6, 0.4, 0.2, 1.0];
+    let command = quad_frame(&mut device, &quad, view, (512, 128), other_clear).expect("encoded");
+    device.submit(vec![command], true).expect("presented");
+    render(&mut renderer, &gpu, &large, &mut events);
+    assert_eq!(surface.presented_frames(), 3);
+    let pixels = large.read(&gpu);
+    assert_eq!(Target::pixel(&pixels, 512, 128, 32), [255, 0, 0, 255]);
+    assert_eq!(Target::pixel(&pixels, 512, 384, 32), [0, 255, 0, 255]);
+    assert_eq!(
+        Target::pixel(&pixels, 512, 384, 96),
+        clear_as_pixels(other_clear),
+        "the new frame"
+    );
+}
+
+#[test]
+fn a_changed_device_refuses_the_bridge() {
+    let gpu = Gpu::new();
+    let (surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let (_target, _events) = report_target(&mut renderer, &gpu);
+    assert!(device.is_current());
+    assert!(texture_id(&acquire(&mut device)) > 0);
+
+    // NSH opens a device again: the bridge has the old one, and says so
+    // rather than hand the new device's buffers to it.
+    let reopened = gpu.reopened();
+    let (_woken, waker) = spy();
+    renderer.prepare(&GpuContext::new(&reopened.device, &reopened.queue).with_waker(waker));
+    assert_eq!(surface.device_generation(), 2);
+    assert!(!device.is_current());
+    assert_eq!(device.device_generation(), 1);
+    let refused = device
+        .acquire_surface_texture()
+        .expect_err("the old device");
+    assert!(refused.contains("generation 1 -> 2"), "{refused}");
+    assert!(!device.present());
+    // A new bridge has the new device.
+    let new = WgpuDevice::from_surface_id(surface.id()).expect("the new device");
+    assert!(new.is_current());
+    assert_eq!(new.device_generation(), 2);
+    assert!(WgpuDevice::from_surface_id(surface.id() + 100).is_err());
+}
+
+#[test]
+fn bad_input_throws_instead_of_reaching_wgpu() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let png = quad_resources(&mut device).texture;
+
+    // Buffers.
+    assert!(device.create_buffer(0, 0x40, false, None).is_err());
+    assert!(
+        device.create_buffer(16, 1 << 10, false, None).is_err(),
+        "a wgpu-only usage bit"
+    );
+    let buffer = device
+        .create_buffer(16, 0x40, false, None)
+        .expect("a uniform buffer");
+    assert!(
+        device.write_buffer(buffer, 0, vec![0; 8]).is_err(),
+        "no COPY_DST"
+    );
+    let writable = device
+        .create_buffer(16, 0x08, false, None)
+        .expect("a copy destination");
+    assert!(
+        device.write_buffer(writable, 2, vec![0; 4]).is_err(),
+        "an unaligned offset"
+    );
+    assert!(
+        device.write_buffer(writable, 0, vec![0; 6]).is_err(),
+        "an unaligned size"
+    );
+    assert!(
+        device.write_buffer(writable, 12, vec![0; 8]).is_err(),
+        "past the end"
+    );
+    assert!(device.write_buffer(writable, 12, vec![0; 4]).is_ok());
+    assert!(
+        device.write_buffer(writable + 100, 0, vec![0; 4]).is_err(),
+        "no such buffer"
+    );
+
+    // Textures and their views.
+    assert!(
+        device
+            .create_texture(json!({ "size": [4, 4], "format": "rgba8", "usage": 16 }).to_string())
+            .is_err()
+    );
+    assert!(
+        device
+            .create_texture(
+                json!({ "size": [0, 4], "format": "rgba8unorm", "usage": 16 }).to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .create_texture(
+                json!({ "size": [4, 4], "format": "rgba8unorm", "usage": 1 << 5 }).to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .create_texture(
+                json!({ "size": [4, 4], "format": "rgba8unorm", "mipLevelCont": 2, "usage": 16 })
+                    .to_string()
+            )
+            .is_err()
+    );
+    let mips = device
+        .create_texture(
+            json!({ "size": [4, 4], "format": "rgba8unorm", "mipLevelCount": 3, "usage": 0x06 })
+                .to_string(),
+        )
+        .expect("a mipmapped texture");
+    assert!(
+        device
+            .create_texture_view(
+                mips,
+                Some(json!({ "baseMipLevel": 2, "mipLevelCount": 2 }).to_string())
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .create_texture_view(mips, Some(json!({ "baseMipLevel": 5 }).to_string()))
+            .is_err()
+    );
+    assert!(
+        device
+            .create_texture_view(mips, Some("{}".to_owned()))
+            .is_ok()
+    );
+    assert!(device.create_texture_view(mips, None).is_ok());
+
+    // Texture writes.
+    let not_writable = device
+        .create_texture(json!({ "size": [4, 4], "format": "rgba8unorm", "usage": 0x4 }).to_string())
+        .unwrap();
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": not_writable }).to_string(),
+                vec![0; 64],
+                "{}".to_string(),
+                "[4, 4]".to_string()
+            )
+            .is_err()
+    );
+    let depth = device
+        .create_texture(
+            json!({ "size": [4, 4], "format": "depth24plus", "usage": 0x06 }).to_string(),
+        )
+        .unwrap();
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": depth }).to_string(),
+                vec![0; 64],
+                "{}".to_string(),
+                "[4, 4]".to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": png }).to_string(),
+                vec![0; 15],
+                "{}".to_string(),
+                "[2, 2]".to_string()
+            )
+            .is_err(),
+        "too small"
+    );
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": png, "origin": [1, 0, 0] }).to_string(),
+                vec![0; 16],
+                "{}".to_string(),
+                "[2, 2]".to_string()
+            )
+            .is_err(),
+        "outside"
+    );
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": png }).to_string(),
+                vec![0; 16],
+                json!({ "bytesPerRow": 4 }).to_string(),
+                "[2, 2]".to_string()
+            )
+            .is_err(),
+        "a row of 2 texels is 8 bytes"
+    );
+    assert!(
+        device
+            .write_texture(
+                json!({ "texture": png }).to_string(),
+                vec![0; 16],
+                "{}".to_string(),
+                "[1, 2, 3, 4]".to_string()
+            )
+            .is_err()
+    );
+
+    // Images.
+    let bitmap = NativeImageBitmap::new(two_by_two_png()).expect("decoded");
+    assert!(
+        device
+            .copy_image_bitmap_to_texture(
+                &bitmap,
+                json!({ "texture": depth }).to_string(),
+                "{}".to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .copy_image_bitmap_to_texture(
+                &bitmap,
+                json!({ "texture": not_writable }).to_string(),
+                "{}".to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .copy_image_bitmap_to_texture(
+                &bitmap,
+                json!({ "texture": png }).to_string(),
+                json!({ "srcOrigin": [1, 1] }).to_string()
+            )
+            .is_err(),
+        "the copy runs outside the image"
+    );
+    assert!(
+        device
+            .copy_image_bitmap_to_texture(
+                &bitmap,
+                json!({ "texture": png, "mipLevel": 1 }).to_string(),
+                "{}".to_string()
+            )
+            .is_err(),
+        "no such mip level"
+    );
+    let mut closed = NativeImageBitmap::from_rgba(1, 1, vec![0; 4]).unwrap();
+    closed.close();
+    assert!(
+        device
+            .copy_image_bitmap_to_texture(
+                &closed,
+                json!({ "texture": png }).to_string(),
+                "{}".to_string()
+            )
+            .is_err(),
+        "a closed image"
+    );
+
+    // Canvases: a 0 × 0 one, a copy outside it or its mip level, a texture that is
+    // not 8-bit RGBA or not writable, a bad descriptor.
+    let mut canvas = NativeCanvas2D::new(4, 4);
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": png }).to_string(),
+                json!({ "srcOrigin": [1, 1] }).to_string()
+            )
+            .is_err(),
+        "the copy runs outside the canvas"
+    );
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": png, "mipLevel": 1 }).to_string(),
+                "{}".to_string()
+            )
+            .is_err(),
+        "no such mip level"
+    );
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": png, "aspect": "depth-only" }).to_string(),
+                "{}".to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": depth }).to_string(),
+                "{}".to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": not_writable }).to_string(),
+                "{}".to_string()
+            )
+            .is_err()
+    );
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(&canvas, "{".to_string(), "{}".to_string())
+            .is_err()
+    );
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": png }).to_string(),
+                json!({ "copySize": [2, 2, 2] }).to_string()
+            )
+            .is_err(),
+        "a canvas is one layer"
+    );
+    canvas.resize(0, 0);
+    assert!(
+        device
+            .copy_canvas_2d_to_texture(
+                &canvas,
+                json!({ "texture": png }).to_string(),
+                "{}".to_string()
+            )
+            .is_err(),
+        "a 0 × 0 canvas"
+    );
+
+    // Pipelines and layouts.
+    assert!(device.create_render_pipeline("{".to_string()).is_err());
+    assert!(device
+        .create_bind_group_layout(
+            json!({ "entries": [{ "binding": 0, "visibility": 0, "buffer": { "type": "uniform" } }] })
+                .to_string()
+        )
+        .is_err(), "no stage");
+    assert!(device
+        .create_bind_group_layout(
+            json!({ "entries": [{ "binding": 0, "visibility": 2, "sampler": { "type": "filter" } }] })
+                .to_string()
+        )
+        .is_err());
+    assert!(device
+        .create_bind_group_layout(
+            json!({ "entries": [{ "binding": 0, "visibility": 2, "buffer": { "type": "uniform" }, "sampler": { "type": "filtering" } }] })
+                .to_string()
+        )
+        .is_err(), "one of them");
+    assert!(
+        device
+            .create_pipeline_layout(json!({ "bindGroupLayouts": [404] }).to_string())
+            .is_err()
+    );
+    assert!(
+        device
+            .render_pipeline_get_bind_group_layout(404, 0)
+            .is_err()
+    );
+    let module = device
+        .create_shader_module(QUAD_WGSL.to_owned(), None)
+        .unwrap();
+    assert!(device
+        .create_render_pipeline(
+            json!({
+                "layout": "auto",
+                "vertex": { "module": module, "entryPoint": "vs", "buffers": [] },
+                "fragment": { "module": module, "entryPoint": "fs", "targets": [{ "format": "rgba8snorm" }] },
+            })
+            .to_string()
+        )
+        .is_err(), "not a format a pipeline renders to");
+}
+
+#[test]
+fn an_invalid_shader_inside_an_error_scope_is_captured_not_fatal() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+
+    // PixiJS compiles shaders inside a scope: the invalid WGSL is made into
+    // a module all the same (as a browser does), and the scope has the error.
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("pushed");
+    let shader = device.create_shader_module(
+        "fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { oops }".to_owned(),
+        None,
+    );
+    assert!(shader.is_ok(), "made all the same: {shader:?}");
+    let error = device
+        .pop_error_scope()
+        .expect("a scope to pop")
+        .expect("the invalid shader's error, captured");
+    assert!(!error.is_empty());
+
+    // A scope nothing went wrong in: no error.
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("pushed");
+    assert_eq!(device.pop_error_scope().expect("a scope to pop"), None);
+
+    // Unknown filters are refused, and a pop without a push throws (the
+    // stack is still empty after).
+    assert!(device.push_error_scope("panic".to_owned()).is_err());
+    assert!(device.pop_error_scope().is_err());
+    device
+        .push_error_scope("internal".to_owned())
+        .expect("pushed");
+    device
+        .push_error_scope("out-of-memory".to_owned())
+        .expect("pushed");
+    assert_eq!(device.pop_error_scope().expect("a scope to pop"), None);
+    assert_eq!(device.pop_error_scope().expect("a scope to pop"), None);
+}
+
+#[test]
+fn an_invalid_pipeline_inside_an_error_scope_is_captured_not_fatal() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let module = device
+        .create_shader_module(QUAD_WGSL.to_owned(), None)
+        .expect("the module");
+
+    // An entry point the module has none of: `wgpu` refuses the pipeline,
+    // the scope has the error, and the bridge hands out the pipeline all
+    // the same (as a browser does).
+    device
+        .push_error_scope("validation".to_owned())
+        .expect("pushed");
+    let pipeline = device
+        .create_render_pipeline(
+            json!({
+                "layout": "auto",
+                "vertex": { "module": module, "entryPoint": "nope", "buffers": [] },
+            })
+            .to_string(),
+        )
+        .expect("made all the same");
+    let error = device
+        .pop_error_scope()
+        .expect("a scope to pop")
+        .expect("the invalid pipeline's error, captured");
+    assert!(!error.is_empty(), "{error}");
+    // Its derived layout is asked for under a caught panic: an answer or
+    // an error, never a crash.
+    let _ = device.render_pipeline_get_bind_group_layout(pipeline, 0);
+
+    // An explicit layout's count is checked without asking `wgpu`, for a
+    // compute pipeline too, and the layout of an empty slot is had back.
+    let empty = device
+        .create_bind_group_layout(json!({ "entries": [] }).to_string())
+        .unwrap();
+    let pipeline_layout = device
+        .create_pipeline_layout(json!({ "bindGroupLayouts": [empty, null] }).to_string())
+        .unwrap();
+    let compute_module = device
+        .create_shader_module(
+            "@compute @workgroup_size(1) fn main(@builtin(global_invocation_id) i: vec3<u32>) {}"
+                .to_owned(),
+            None,
+        )
+        .unwrap();
+    let compute = device
+        .create_compute_pipeline(
+            json!({
+                "layout": { "pipelineLayoutId": pipeline_layout },
+                "compute": { "module": compute_module, "entryPoint": "main", "constants": {} },
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(
+        device
+            .compute_pipeline_get_bind_group_layout(compute, 2)
+            .is_err()
+    );
+    let of_slot = device
+        .compute_pipeline_get_bind_group_layout(compute, 1)
+        .unwrap();
+    assert_ne!(of_slot, empty);
+    assert!(
+        device
+            .compute_pipeline_get_bind_group_layout(compute, 1)
+            .is_ok()
+    );
+}
+
+#[test]
+fn limits_and_features_are_reported_as_webgpu_names() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, device) = surface_renderer_device(&gpu);
+    let limits: Value = serde_json::from_str(&device.limits_json()).expect("JSON");
+    for key in [
+        "maxTextureDimension2D",
+        "maxBindGroups",
+        "maxBufferSize",
+        "minUniformBufferOffsetAlignment",
+        "maxComputeWorkgroupSizeX",
+    ] {
+        assert!(limits[key].is_u64(), "{key}");
+    }
+    assert!(
+        limits.get("maxPushConstantSize").is_none(),
+        "no wgpu-only limit"
+    );
+    let features: Value = serde_json::from_str(&device.features_json()).expect("JSON");
+    assert!(
+        features
+            .as_array()
+            .expect("an array")
+            .iter()
+            .all(|f| f.is_string())
+    );
+}
+
+#[test]
+fn thousands_of_frames_through_the_bridge_keep_the_device() {
+    let gpu = Gpu::new();
+    let (surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let (target, mut events) = report_target(&mut renderer, &gpu);
+    let quad = quad_resources(&mut device);
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    for _ in 0..3000 {
+        let back = texture_id(&acquire(&mut device));
+        let view = device.create_texture_view(back, None).unwrap();
+        let command = quad_frame(&mut device, &quad, view, (256, 256), clear).expect("encoded");
+        device
+            .submit(vec![command], true)
+            .expect("submitted and presented");
+        render(&mut renderer, &gpu, &target, &mut events);
+    }
+    assert_eq!(surface.presented_frames(), 3000);
+    // Views and the surface's back buffer do not accumulate per frame: only
+    // the PNG's resources and the one live surface texture/view remain.
+    assert!(
+        device.views.items.len() <= 4,
+        "the surface's per-frame views accumulate: {} views",
+        device.views.items.len()
+    );
+    assert!(
+        device.textures.items.len() <= 4,
+        "the surface's per-frame textures accumulate: {} textures",
+        device.textures.items.len()
+    );
+}
+
+#[test]
+fn destroying_a_texture_removes_the_views_made_from_it() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let texture = device
+        .create_texture(
+            json!({ "size": [4, 4], "format": "rgba8unorm", "usage": 0x06 }).to_string(),
+        )
+        .expect("a texture");
+    let first = device.create_texture_view(texture, None).expect("a view");
+    let second = device
+        .create_texture_view(texture, Some("{}".to_owned()))
+        .expect("another view");
+    assert!(device.views.get(first).is_ok());
+    assert!(device.views.get(second).is_ok());
+    device.destroy_texture(texture);
+    assert!(
+        device.views.get(first).is_err(),
+        "the texture's first view is gone"
+    );
+    assert!(
+        device.views.get(second).is_err(),
+        "the texture's second view is gone"
+    );
+}
+
+#[test]
+fn a_render_bundle_from_the_ts_descriptor_draws_into_the_surface() {
+    let gpu = Gpu::new();
+    let (surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let (target, mut events) = report_target(&mut renderer, &gpu);
+    let quad = quad_resources(&mut device);
+
+    // The exact JSON shape `serialize.ts` emits for `finishRenderBundle`.
+    let descriptor = r#"{"colorFormats":["rgba8unorm"],"sampleCount":1,"depthReadOnly":false,"stencilReadOnly":false}"#;
+    let bundle_ops = json!([
+        { "op": "setPipeline", "pipeline": quad.pipeline },
+        { "op": "setBindGroup", "index": 0, "bindGroup": quad.bind_group, "dynamicOffsets": [] },
+        { "op": "setVertexBuffer", "slot": 0, "buffer": quad.vertex_buffer },
+        { "op": "setIndexBuffer", "buffer": quad.index_buffer, "format": "uint16" },
+        { "op": "drawIndexed", "indexCount": 6 },
+    ])
+    .to_string();
+    let bundle = device
+        .finish_render_bundle(descriptor.to_owned(), bundle_ops)
+        .expect("the render bundle");
+
+    let back = texture_id(&acquire(&mut device));
+    let view = device
+        .create_texture_view(back, None)
+        .expect("the back buffer's view");
+    let clear = [0.2, 0.4, 0.6, 1.0];
+    let command_ops = json!([{
+        "op": "beginRenderPass",
+        "label": "the bundle",
+        "colorAttachments": [{
+            "viewId": view,
+            "loadOp": "clear",
+            "storeOp": "store",
+            "clearValue": { "r": clear[0], "g": clear[1], "b": clear[2], "a": clear[3] },
+        }],
+        "ops": [
+            { "op": "setViewport", "x": 0.0, "y": 0.0, "width": 256.0, "height": 256.0 },
+            { "op": "setScissorRect", "x": 0, "y": 0, "width": 256, "height": 256 },
+            { "op": "executeBundles", "bundles": [bundle] },
+        ],
+    }])
+    .to_string();
+    let command = device.finish_command_encoder(command_ops).expect("encoded");
+    device
+        .submit(vec![command], true)
+        .expect("submitted and presented");
+    render(&mut renderer, &gpu, &target, &mut events);
+    assert_eq!(surface.presented_frames(), 1);
+    let pixels = target.read(&gpu);
+    assert_eq!(
+        Target::pixel(&pixels, 256, 64, 64),
+        [255, 0, 0, 255],
+        "top left, drawn by the bundle"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 256, 192, 64),
+        [0, 255, 0, 255],
+        "top right, drawn by the bundle"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 256, 64, 192),
+        [0, 0, 255, 255],
+        "bottom left, drawn by the bundle"
+    );
+    assert_eq!(
+        Target::pixel(&pixels, 256, 192, 192),
+        clear_as_pixels(clear),
+        "the clear, under no alpha"
+    );
+}

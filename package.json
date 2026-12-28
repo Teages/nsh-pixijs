@@ -25,6 +25,9 @@
       "onFail": "download"
     }
   },
+  "dependencies": {
+    "pixi.js": "^8.24.0"
+  },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
     "eslint": "^10.13.0"

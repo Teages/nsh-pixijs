@@ -26,3 +26,31 @@ path = "ext/nsh-pixijs/src/lib.rs"
 [dependencies]
 # The NSH this nshm builds with. `nsh add` checks it against the running `nsh`.
 nsh-core = "0.11"
+# GPU views: `GpuRenderer` (the render thread's side of a surface) and its
+# `wgpu` (30), which `nsh_gpu::wgpu` re-exports. 0.11.0 pins `nsh-core =0.11.0`,
+# which the playground's workspace pins too; the root resolves to the same.
+nsh-gpu = "0.11"
+# The `ready` event's JSON, and the WebGPU descriptors TS passes `WgpuDevice`.
+serde = { version = "1", features = [ "derive" ] }
+serde_json = "1"
+# Images decoded in Rust for `NativeImageBitmap`: PNG, JPEG and WebP, as a
+# browser's `createImageBitmap` does (nothing else: no GIF, no TIFF, no EXIF).
+image = { version = "0.25", default-features = false, features = [
+  "png",
+  "jpeg",
+  "webp",
+] }
+# `WgpuDevice::popErrorScope` waits for the popped scope's result, on JS's
+# thread (a sync call).
+pollster = "0.4"
+# Text rasterized in Rust for `NativeCanvas2D`: shaped by `cosmic-text` over
+# the installed fonts (kerning, ligatures, CJK fallback by script), its
+# outlines drawn by `tiny-skia`; `swash` (cosmic-text's own) scales the
+# outlines and the bitmap glyphs (emoji). No fontconfig: macOS and Windows
+# font directories are scanned as they are.
+cosmic-text = { version = "0.19", default-features = false, features = [
+  "std",
+  "swash",
+] }
+tiny-skia = "0.12"
+swash = "0.2"

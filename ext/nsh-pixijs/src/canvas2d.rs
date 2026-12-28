@@ -1,0 +1,3118 @@
+//! A Canvas 2D context for text, in Rust (`NativeCanvas2D`): the `2d`
+//! context a PixiJS `Text` draws its texture with, on JS's thread and
+//! without a browser's `<canvas>`. Text is shaped by `cosmic-text` over the
+//! installed fonts (kerning, ligatures, bold and italic faces, and a CJK or
+//! emoji glyph found by script when the font lacks it), its outlines drawn
+//! as vectors by `tiny-skia` (filled or stroked, solid or gradient, under
+//! the current transform, with a blurred drop shadow), and bitmap glyphs
+//! (color emoji) blitted from `swash`. The pixels stay in Rust: a texture
+//! upload ([`crate::WgpuDevice::copy_canvas_2d_to_texture`]) copies them
+//! without crossing JS, and [`NativeCanvas2D::rgba`] shows them to TS.
+//!
+//! The state is the Canvas 2D drawing state a text needs: the transform
+//! (`save`/`restore`), `font`, `textBaseline`, `textAlign`, `letterSpacing`,
+//! `fillStyle`/`strokeStyle` (a color or a gradient), the stroke's
+//! `lineWidth`/`lineCap`/`lineJoin`/`miterLimit`, and the shadow's
+//! `shadowColor`/`shadowBlur`/`shadowOffsetX`/`shadowOffsetY`. A value a
+//! canvas would ignore (an unparsable `font`, an unknown baseline, a
+//! non-finite number) is ignored here too, the previous value kept.
+//!
+//! Pixels are `tiny-skia`'s: premultiplied RGBA8, rows from the top.
+
+use std::{
+    borrow::Cow,
+    sync::{LazyLock, Mutex, MutexGuard},
+};
+
+use cosmic_text::{
+    Attrs, AttrsList, CacheKeyFlags, Family, FamilyOwned, FontSystem, Hinting, LayoutLine,
+    ShapeLine, Shaping, Stretch, Style, Weight, Wrap,
+};
+use nsh_core::canvas::CanvasFont;
+use nsh_core::prelude::*;
+use nsh_core::{
+    Color as CssColor, FamilyName, css_font_families, font_families as css_font_families_parser,
+};
+use serde::Deserialize;
+use serde_json::json;
+use swash::scale::{Render, ScaleContext, Source, StrikeWith, image::Content};
+use swash::zeno::{Command, Format, PathData};
+use tiny_skia::{
+    Color, ColorU8, FillRule, GradientStop, IntSize, LineCap, LineJoin, Mask, Paint, Path,
+    PathBuilder, Pixmap, PixmapPaint, Point, Rect, Shader, SpreadMode, Stroke, Transform,
+};
+
+/// The system's fonts, loaded once: every canvas shapes through it.
+///
+/// A poisoned lock is recovered: the font system is caches over font data,
+/// nothing a panicking draw could corrupt.
+static FONT_SYSTEM: LazyLock<Mutex<FontSystem>> = LazyLock::new(|| {
+    let mut font_system = FontSystem::new();
+    // The generic families, as the browser on the platform names them
+    // (cosmic-text's own are Linux's, and none of them is on a Mac).
+    let db = font_system.db_mut();
+    if cfg!(target_os = "macos") {
+        db.set_sans_serif_family("Helvetica");
+        db.set_serif_family("Times");
+        db.set_monospace_family("Menlo");
+    }
+    Mutex::new(font_system)
+});
+
+/// The font system, locked.
+fn font_system() -> MutexGuard<'static, FontSystem> {
+    FONT_SYSTEM
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The `wght` variation axis, for variable fonts.
+const WGHT: swash::Tag = swash::Tag::from_be_bytes(*b"wght");
+
+/// The families of the system font, most preferred first: what `system-ui`
+/// is set in where one is installed.
+const SYSTEM_FAMILIES: &[&str] = &[".AppleSystemUIFont", "Helvetica Neue"];
+
+/// Black, opaque: the silhouette a shadow is cast from.
+const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+/// A CSS color, as RGBA8.
+type Rgba = [u8; 4];
+
+/// `channel` at `alpha`, premultiplied (rounded).
+fn at_alpha(channel: u8, alpha: u8) -> u8 {
+    ((u32::from(channel) * u32::from(alpha) + 127) / 255) as u8
+}
+
+/// Parses a CSS color (`#f0a`, `#11223380`, `rgb(10, 20, 30)`,
+/// `rgba(10, 20, 30, 0.5)`, `hsl(..)`, `red`, `transparent`); `None` for
+/// what is not one, as a canvas ignores it.
+fn parse_color(css: &str) -> Option<Rgba> {
+    let packed = CssColor::parse(css)?.0;
+    Some([
+        (packed >> 24) as u8,
+        (packed >> 16) as u8,
+        (packed >> 8) as u8,
+        packed as u8,
+    ])
+}
+
+/// A color as `tiny-skia`'s.
+fn color(rgba: Rgba) -> Color {
+    let [r, g, b, a] = rgba;
+    Color::from_rgba8(r, g, b, a)
+}
+
+/// A finite `f64` as `f32`.
+fn finite(value: f64) -> Option<f32> {
+    value.is_finite().then_some(value as f32)
+}
+
+/// The rectangle `(x, y, w, h)`: `None` for a negative or non-finite one.
+fn rect_from(x: f64, y: f64, w: f64, h: f64) -> Option<Rect> {
+    Rect::from_xywh(x as f32, y as f32, w as f32, h as f32)
+}
+
+/// `bounds` grown to hold `rect`.
+fn include(bounds: &mut Option<Rect>, rect: Option<Rect>) {
+    if let (Some(so_far), Some(rect)) = (*bounds, rect) {
+        *bounds = Rect::from_ltrb(
+            so_far.left().min(rect.left()),
+            so_far.top().min(rect.top()),
+            so_far.right().max(rect.right()),
+            so_far.bottom().max(rect.bottom()),
+        );
+    } else if rect.is_some() {
+        *bounds = rect;
+    }
+}
+
+// --- The font -------------------------------------------------------------------------------
+
+/// One family of a `font`: a generic one, or a family's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FontFamily {
+    /// `system-ui` / `sans-serif`.
+    System,
+    Serif,
+    Monospace,
+    Cursive,
+    Fantasy,
+    Named(String),
+}
+
+impl FontFamily {
+    fn css_name(&self) -> &str {
+        match self {
+            FontFamily::System => "system-ui",
+            FontFamily::Serif => "serif",
+            FontFamily::Monospace => "monospace",
+            FontFamily::Cursive => "cursive",
+            FontFamily::Fantasy => "fantasy",
+            FontFamily::Named(name) => name,
+        }
+    }
+}
+
+/// A parsed CSS `font` shorthand.
+#[derive(Clone, Debug, PartialEq)]
+struct FontSpec {
+    /// `Normal`, or `Italic` for `italic` and `oblique` alike (the font
+    /// system matches an oblique face to it).
+    style: Style,
+    /// 100..=900.
+    weight: u16,
+    /// In pixels.
+    size: f32,
+    /// Most preferred first; never empty.
+    families: Vec<FontFamily>,
+}
+
+impl FontSpec {
+    /// The canvas default, `10px sans-serif`.
+    fn default() -> Self {
+        FontSpec {
+            style: Style::Normal,
+            weight: 400,
+            size: 10.0,
+            families: vec![FontFamily::System],
+        }
+    }
+
+    /// Parses the shorthand (`italic bold 24px "PingFang SC", Arial,
+    /// sans-serif`, `600 16px sans-serif`, `12px/1.5 system-ui`); `None`
+    /// when invalid, as it is to a canvas.
+    fn parse(css: &str) -> Option<FontSpec> {
+        let font = CanvasFont::parse(css)?;
+        let families: Vec<FontFamily> =
+            css_font_families_parser(font.family.as_deref().unwrap_or("sans-serif"))
+                .map(|family| match family {
+                    FamilyName::System | FamilyName::Rounded => FontFamily::System,
+                    FamilyName::Serif => FontFamily::Serif,
+                    FamilyName::Monospace => FontFamily::Monospace,
+                    FamilyName::Named("cursive") => FontFamily::Cursive,
+                    FamilyName::Named("fantasy") => FontFamily::Fantasy,
+                    FamilyName::Named(name) => FontFamily::Named(name.to_owned()),
+                    _ => FontFamily::System,
+                })
+                .collect();
+        (!families.is_empty()).then_some(FontSpec {
+            style: if font.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            },
+            weight: font.weight,
+            size: font.size.0,
+            families,
+        })
+    }
+
+    /// As CSS writes it: `italic 700 24px "PingFang SC", Arial, sans-serif`.
+    fn to_css(&self) -> String {
+        let style = match self.style {
+            Style::Normal => "",
+            Style::Italic => "italic ",
+            Style::Oblique => "oblique ",
+        };
+        let names: Vec<&str> = self.families.iter().map(|f| f.css_name()).collect();
+        let list = css_font_families(&names.join(", "));
+        format!("{style}{} {}px {list}", self.weight, self.size)
+    }
+}
+
+/// The first of `families` the machine has, as the font system matches
+/// it: a generic family is itself, a name is the face's own spelling of
+/// it (`helvetica neue` is `Helvetica Neue`); `system-ui` is the system
+/// font where one is installed, else the sans-serif one; none found is
+/// the sans-serif one.
+fn resolve_family(font_system: &FontSystem, families: &[FontFamily]) -> FamilyOwned {
+    let installed = |name: &str| -> Option<String> {
+        font_system
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter())
+            .find(|(family, _)| family.eq_ignore_ascii_case(name))
+            .map(|(family, _)| family.clone())
+    };
+    for family in families {
+        match family {
+            FontFamily::Named(name) => {
+                if let Some(found) = installed(name) {
+                    return FamilyOwned::new(Family::Name(&found));
+                }
+            }
+            FontFamily::System => {
+                let found = SYSTEM_FAMILIES.iter().find_map(|name| installed(name));
+                return FamilyOwned::new(match &found {
+                    Some(found) => Family::Name(found),
+                    None => Family::SansSerif,
+                });
+            }
+            FontFamily::Serif => return FamilyOwned::new(Family::Serif),
+            FontFamily::Monospace => return FamilyOwned::new(Family::Monospace),
+            FontFamily::Cursive => return FamilyOwned::new(Family::Cursive),
+            FontFamily::Fantasy => return FamilyOwned::new(Family::Fantasy),
+        }
+    }
+    FamilyOwned::new(Family::SansSerif)
+}
+
+// --- The drawing state -----------------------------------------------------------------------
+
+/// `textBaseline`: where the `y` of a text sits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextBaseline {
+    #[default]
+    Alphabetic,
+    Top,
+    Hanging,
+    Middle,
+    Ideographic,
+    Bottom,
+}
+
+impl TextBaseline {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "alphabetic" => TextBaseline::Alphabetic,
+            "top" => TextBaseline::Top,
+            "hanging" => TextBaseline::Hanging,
+            "middle" => TextBaseline::Middle,
+            "ideographic" => TextBaseline::Ideographic,
+            "bottom" => TextBaseline::Bottom,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            TextBaseline::Alphabetic => "alphabetic",
+            TextBaseline::Top => "top",
+            TextBaseline::Hanging => "hanging",
+            TextBaseline::Middle => "middle",
+            TextBaseline::Ideographic => "ideographic",
+            TextBaseline::Bottom => "bottom",
+        }
+    }
+
+    /// How far below the baseline line `self` the alphabetic baseline is
+    /// (negative: above it), for a font whose box rises `ascent` over it and
+    /// sinks `descent` under it: `top` is the top of the box, `bottom` its
+    /// bottom, `middle` the middle of the em square, `hanging` four fifths of
+    /// the way up (where browsers hang it in a font without the metric), and
+    /// `ideographic` the bottom of the box.
+    fn offset(self, ascent: f32, descent: f32) -> f32 {
+        match self {
+            TextBaseline::Alphabetic => 0.0,
+            TextBaseline::Top => ascent,
+            TextBaseline::Hanging => ascent * 0.8,
+            TextBaseline::Middle => (ascent - descent) / 2.0,
+            TextBaseline::Ideographic | TextBaseline::Bottom => -descent,
+        }
+    }
+}
+
+/// `textAlign`: where the `x` of a text sits (left to right text, as
+/// PixiJS sets no direction).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TextAlign {
+    #[default]
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+}
+
+impl TextAlign {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "start" => TextAlign::Start,
+            "end" => TextAlign::End,
+            "left" => TextAlign::Left,
+            "right" => TextAlign::Right,
+            "center" => TextAlign::Center,
+            _ => return None,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            TextAlign::Start => "start",
+            TextAlign::End => "end",
+            TextAlign::Left => "left",
+            TextAlign::Right => "right",
+            TextAlign::Center => "center",
+        }
+    }
+
+    /// How far left a line of `width` starts from `x`.
+    fn shift(self, width: f32) -> f32 {
+        match self {
+            TextAlign::Start | TextAlign::Left => 0.0,
+            TextAlign::End | TextAlign::Right => -width,
+            TextAlign::Center => -width / 2.0,
+        }
+    }
+}
+
+/// A color stop of a gradient: `0.0..=1.0`, and its color.
+#[derive(Clone, Debug, PartialEq)]
+struct Stop {
+    offset: f32,
+    color: Rgba,
+}
+
+/// A gradient as TS describes it (the JSON of `setFillGradient`).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+enum GradientDesc {
+    Linear {
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        stops: Vec<StopDesc>,
+    },
+    Radial {
+        x0: f64,
+        y0: f64,
+        r0: f64,
+        x1: f64,
+        y1: f64,
+        r1: f64,
+        stops: Vec<StopDesc>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopDesc {
+    offset: f64,
+    color: String,
+}
+
+/// `fillStyle` or `strokeStyle`: a color, or a gradient in user space (the
+/// current transform maps it when drawing, as a canvas does).
+#[derive(Clone, Debug, PartialEq)]
+enum PaintStyle {
+    Solid(Rgba),
+    Linear {
+        start: (f32, f32),
+        end: (f32, f32),
+        stops: Vec<Stop>,
+    },
+    Radial {
+        start: (f32, f32),
+        r0: f32,
+        end: (f32, f32),
+        r1: f32,
+        stops: Vec<Stop>,
+    },
+}
+
+impl PaintStyle {
+    /// The gradient of `json` ({ kind: "linear", x0, y0, x1, y1, stops: [{
+    /// offset, color }] } or { kind: "radial", x0, y0, r0, x1, y1, r1,
+    /// stops }); `Err` for what a canvas throws for (a negative radius) or
+    /// for what is not a gradient at all. Offsets outside `0.0..=1.0` are
+    /// clamped, and the stops sorted.
+    fn parse_gradient(json: &str) -> Result<PaintStyle, String> {
+        let desc: GradientDesc = serde_json::from_str(json)
+            .map_err(|e| format!("not a gradient ({{ kind, .., stops }}): {e}"))?;
+        let parse_stops = |stops: Vec<StopDesc>| -> Result<Vec<Stop>, String> {
+            if stops.is_empty() {
+                return Err("a gradient has at least one color stop".to_owned());
+            }
+            let mut stops: Vec<Stop> = stops
+                .into_iter()
+                .map(|stop| {
+                    if !stop.offset.is_finite() {
+                        return Err("a color stop's offset is a number".to_owned());
+                    }
+                    Ok(Stop {
+                        offset: stop.offset.clamp(0.0, 1.0) as f32,
+                        color: parse_color(&stop.color).ok_or_else(|| {
+                            format!("a color stop's color is not a CSS color: {:?}", stop.color)
+                        })?,
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+            Ok(stops)
+        };
+        match desc {
+            GradientDesc::Linear {
+                x0,
+                y0,
+                x1,
+                y1,
+                stops,
+            } => {
+                let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (finite(x0), finite(y0), finite(x1), finite(y1))
+                else {
+                    return Err("a gradient's points are finite numbers".to_owned());
+                };
+                Ok(PaintStyle::Linear {
+                    start: (x0, y0),
+                    end: (x1, y1),
+                    stops: parse_stops(stops)?,
+                })
+            }
+            GradientDesc::Radial {
+                x0,
+                y0,
+                r0,
+                x1,
+                y1,
+                r1,
+                stops,
+            } => {
+                let (Some(x0), Some(y0), Some(r0), Some(x1), Some(y1), Some(r1)) = (
+                    finite(x0),
+                    finite(y0),
+                    finite(r0),
+                    finite(x1),
+                    finite(y1),
+                    finite(r1),
+                ) else {
+                    return Err("a gradient's points and radii are finite numbers".to_owned());
+                };
+                if r0 < 0.0 || r1 < 0.0 {
+                    return Err("a gradient's radius is not negative".to_owned());
+                }
+                Ok(PaintStyle::Radial {
+                    start: (x0, y0),
+                    r0,
+                    end: (x1, y1),
+                    r1,
+                    stops: parse_stops(stops)?,
+                })
+            }
+        }
+    }
+
+    /// As a `tiny-skia` paint, in user space; a degenerate gradient (a
+    /// linear one from a point to itself, a radial one of one point) paints
+    /// nothing, as a canvas's does.
+    fn paint(&self) -> Paint<'static> {
+        let shader = match self {
+            PaintStyle::Solid(rgba) => Shader::SolidColor(color(*rgba)),
+            PaintStyle::Linear { start, end, stops } if *start != *end => {
+                linear_shader(*start, *end, stops).unwrap_or_else(transparent)
+            }
+            PaintStyle::Radial {
+                start,
+                r0,
+                end,
+                r1,
+                stops,
+            } if !(*start == *end && *r0 == *r1) => {
+                radial_shader(*start, *r0, *end, *r1, stops).unwrap_or_else(transparent)
+            }
+            // A degenerate gradient paints nothing, whatever its stops.
+            _ => transparent(),
+        };
+        Paint {
+            shader,
+            ..Paint::default()
+        }
+    }
+
+    /// The color at user-space `(x, y)`: a solid's own, or the gradient's
+    /// stops interpolated there (for a glyph that is an alpha mask, which
+    /// the shader cannot paint through).
+    fn sample(&self, x: f32, y: f32) -> Color {
+        match self {
+            PaintStyle::Solid(rgba) => color(*rgba),
+            PaintStyle::Linear { start, end, stops } => {
+                let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+                let length = dx * dx + dy * dy;
+                let t = if length == 0.0 {
+                    0.0
+                } else {
+                    (((x - start.0) * dx + (y - start.1) * dy) / length).clamp(0.0, 1.0)
+                };
+                sample_stops(stops, t)
+            }
+            PaintStyle::Radial {
+                start,
+                r0,
+                end,
+                r1,
+                stops,
+            } => {
+                // The parameter of the circle (between the two) through the
+                // point: the quadratic of its center and radius along the axis.
+                let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+                let dr = r1 - r0;
+                let (px, py) = (x - start.0, y - start.1);
+                let a = dx * dx + dy * dy - dr * dr;
+                let b = 2.0 * (px * dx + py * dy - dr * r0);
+                let c = px * px + py * py - r0 * r0;
+                let t = if a.abs() < 1e-6 {
+                    if b.abs() < 1e-6 {
+                        f32::from(c > 0.0)
+                    } else {
+                        -c / b
+                    }
+                } else {
+                    let discriminant = b * b - 4.0 * a * c;
+                    if discriminant < 0.0 {
+                        0.0
+                    } else {
+                        let root = discriminant.sqrt();
+                        // The smaller root: where the growing circle reaches it.
+                        ((-b - root) / (2.0 * a)).min((-b + root) / (2.0 * a))
+                    }
+                };
+                sample_stops(stops, t.clamp(0.0, 1.0))
+            }
+        }
+    }
+
+    /// Whether nothing drawn with it shows.
+    fn is_invisible(&self) -> bool {
+        let clear = |stops: &[Stop]| stops.iter().all(|stop| stop.color[3] == 0);
+        match self {
+            PaintStyle::Solid([_, _, _, 0]) => true,
+            PaintStyle::Solid(_) => false,
+            PaintStyle::Linear { start, end, stops } => start == end || clear(stops),
+            PaintStyle::Radial {
+                start,
+                r0,
+                end,
+                r1,
+                stops,
+            } => (start == end && r0 == r1) || clear(stops),
+        }
+    }
+}
+
+/// The stops' color at `t`, interpolated straight, as the shaders do.
+fn sample_stops(stops: &[Stop], t: f32) -> Color {
+    let first = &stops[0];
+    let last = &stops[stops.len() - 1];
+    let (a, b) = if t <= first.offset {
+        (first, first)
+    } else if t >= last.offset {
+        (last, last)
+    } else {
+        let next = stops
+            .iter()
+            .position(|stop| stop.offset >= t)
+            .unwrap_or(stops.len() - 1);
+        (&stops[next - 1], &stops[next])
+    };
+    if a.offset == b.offset {
+        return color(b.color);
+    }
+    let k = (t - a.offset) / (b.offset - a.offset);
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * k).round() as u8;
+    let [ar, ag, ab, aa] = a.color;
+    let [br, bg, bb, ba] = b.color;
+    Color::from_rgba8(mix(ar, br), mix(ag, bg), mix(ab, bb), mix(aa, ba))
+}
+
+fn gradient_stops(stops: &[Stop]) -> Vec<GradientStop> {
+    stops
+        .iter()
+        .map(|stop| GradientStop::new(stop.offset, color(stop.color)))
+        .collect()
+}
+
+fn linear_shader(start: (f32, f32), end: (f32, f32), stops: &[Stop]) -> Option<Shader<'static>> {
+    tiny_skia::LinearGradient::new(
+        Point::from_xy(start.0, start.1),
+        Point::from_xy(end.0, end.1),
+        gradient_stops(stops),
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+}
+
+fn radial_shader(
+    start: (f32, f32),
+    r0: f32,
+    end: (f32, f32),
+    r1: f32,
+    stops: &[Stop],
+) -> Option<Shader<'static>> {
+    tiny_skia::RadialGradient::new(
+        Point::from_xy(start.0, start.1),
+        r0,
+        Point::from_xy(end.0, end.1),
+        r1,
+        gradient_stops(stops),
+        SpreadMode::Pad,
+        Transform::identity(),
+    )
+}
+
+/// A paint that draws nothing.
+fn transparent() -> Shader<'static> {
+    Shader::SolidColor(Color::from_rgba8(0, 0, 0, 0))
+}
+
+/// The Canvas 2D drawing state a text needs.
+#[derive(Clone, Debug, PartialEq)]
+struct CanvasState {
+    transform: Transform,
+    font: FontSpec,
+    text_baseline: TextBaseline,
+    text_align: TextAlign,
+    fill: PaintStyle,
+    stroke: PaintStyle,
+    line_width: f32,
+    line_cap: LineCap,
+    line_join: LineJoin,
+    miter_limit: f32,
+    shadow_color: Rgba,
+    shadow_blur: f32,
+    shadow_offset_x: f32,
+    shadow_offset_y: f32,
+    letter_spacing: f32,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        CanvasState {
+            transform: Transform::identity(),
+            font: FontSpec::default(),
+            text_baseline: TextBaseline::Alphabetic,
+            text_align: TextAlign::Start,
+            fill: PaintStyle::Solid(BLACK),
+            stroke: PaintStyle::Solid(BLACK),
+            line_width: 1.0,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Miter,
+            miter_limit: 10.0,
+            shadow_color: [0, 0, 0, 0],
+            shadow_blur: 0.0,
+            shadow_offset_x: 0.0,
+            shadow_offset_y: 0.0,
+            letter_spacing: 0.0,
+        }
+    }
+}
+
+impl CanvasState {
+    /// The stroke `strokeText` draws with.
+    fn stroke(&self) -> Stroke {
+        Stroke {
+            width: self.line_width,
+            miter_limit: self.miter_limit,
+            line_cap: self.line_cap,
+            line_join: self.line_join,
+            dash: None,
+        }
+    }
+}
+
+// --- Shaping ---------------------------------------------------------------------------------
+
+/// A text shaped and laid out on one line, with its font's box.
+struct Shaped {
+    line: LayoutLine,
+    /// How far the font's box rises over the alphabetic baseline, in pixels.
+    ascent: f32,
+    /// How far it sinks under it.
+    descent: f32,
+}
+
+/// The text a canvas draws: its ASCII whitespace (a tab, a newline) as
+/// spaces, as `fillText` reads it.
+fn canvas_text(text: &str) -> Cow<'_, str> {
+    let is_other_whitespace = |c: char| matches!(c, '\t' | '\n' | '\r' | '\x0c');
+    if text.contains(is_other_whitespace) {
+        Cow::Owned(
+            text.chars()
+                .map(|c| if is_other_whitespace(c) { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Shapes `text` (one line) in `font`, tracking it by `letter_spacing`
+/// pixels after every glyph, the last one too (as a canvas's
+/// `letterSpacing` does, which is why PixiJS takes one spacing off a
+/// measured width).
+fn shape_text(
+    font_system: &mut FontSystem,
+    text: &str,
+    font: &FontSpec,
+    letter_spacing: f32,
+) -> Shaped {
+    let family = resolve_family(font_system, &font.families);
+    let tracking = if font.size > 0.0 {
+        letter_spacing / font.size
+    } else {
+        0.0
+    };
+    let attrs = Attrs::new()
+        .family(family.as_family())
+        .weight(Weight(font.weight))
+        .style(font.style)
+        .stretch(Stretch::Normal)
+        .letter_spacing(tracking);
+    let attrs_list = AttrsList::new(&attrs);
+    let shaped = ShapeLine::new(font_system, text, &attrs_list, Shaping::Advanced, 0);
+    let line = shaped
+        .layout(font.size, None, Wrap::None, None, None, Hinting::Disabled)
+        .into_iter()
+        .next()
+        .unwrap_or_else(empty_line);
+    let (ascent, descent) = font_box(font_system, family.as_family(), font);
+    Shaped {
+        line,
+        ascent,
+        descent,
+    }
+}
+
+/// An empty line: what no text lays out to.
+fn empty_line() -> LayoutLine {
+    LayoutLine {
+        w: 0.0,
+        max_ascent: 0.0,
+        max_descent: 0.0,
+        line_height_opt: None,
+        glyphs: Vec::new(),
+        decorations: Vec::new(),
+    }
+}
+
+/// The font's box for `font` (the first family the machine has, in the
+/// weight and style): `(ascent, descent)` in pixels, from the font's own
+/// metrics as browsers read them (hhea, or the typo metrics a font marks
+/// as the ones to use). A font with no face at all gives the em square's
+/// usual share.
+fn font_box(font_system: &mut FontSystem, family: Family<'_>, font: &FontSpec) -> (f32, f32) {
+    let id = font_system.db().query(&cosmic_text::fontdb::Query {
+        families: &[family],
+        weight: Weight(font.weight),
+        stretch: Stretch::Normal,
+        style: font.style,
+    });
+    let face = id.and_then(|id| font_system.get_font(id, Weight(font.weight)));
+    if let Some(face) = face {
+        let metrics = face.metrics();
+        let upem = f32::from(metrics.units_per_em);
+        let (ascent, descent) = (metrics.ascent / upem, metrics.descent.abs() / upem);
+        if ascent.is_finite() && descent.is_finite() && ascent > 0.0 && descent >= 0.0 {
+            return (ascent * font.size, descent * font.size);
+        }
+    }
+    (0.8 * font.size, 0.2 * font.size)
+}
+
+// --- A drawn text ----------------------------------------------------------------------------
+
+/// How the current transform scales, along each axis.
+struct DeviceScale {
+    x: f32,
+    y: f32,
+}
+
+impl DeviceScale {
+    fn of(transform: Transform) -> Self {
+        let length = |a: f32, b: f32| (a * a + b * b).sqrt();
+        DeviceScale {
+            x: length(transform.sx, transform.ky),
+            y: length(transform.kx, transform.sy),
+        }
+    }
+
+    /// Whether the transform is a uniform scale (a translation aside), so
+    /// an image scaled by it is drawn one pixel per device pixel.
+    fn is_uniform(&self, transform: Transform) -> bool {
+        transform.kx == 0.0
+            && transform.ky == 0.0
+            && (self.x - self.y).abs() <= 0.001 * self.x.abs().max(1.0)
+    }
+
+    /// The pixels per user unit to scale a bitmap glyph at: the device
+    /// scale when uniform, the larger axis otherwise (so nothing is
+    /// undersampled); 1 for a transform that flattens the text away.
+    fn for_bitmaps(&self, transform: Transform) -> f32 {
+        let scale = if self.is_uniform(transform) {
+            self.x
+        } else {
+            self.x.max(self.y)
+        };
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
+    }
+}
+
+/// A glyph that is an image: a color glyph (emoji) or an alpha mask.
+struct GlyphImage {
+    /// Premultiplied, as `tiny-skia` draws it: a color glyph's own colors,
+    /// a mask's coverage through the paint.
+    pixmap: Pixmap,
+    /// The pixels per user unit it was scaled at.
+    scale: f32,
+    /// Its left edge from the glyph's origin, in its pixels.
+    left: f32,
+    /// Its top edge over the origin, in its pixels.
+    top: f32,
+    /// The glyph's origin in user space.
+    pen: Point,
+}
+
+impl GlyphImage {
+    /// Its bounds in user space.
+    fn bounds(&self) -> Option<Rect> {
+        Rect::from_xywh(
+            self.pen.x + self.left / self.scale,
+            self.pen.y - self.top / self.scale,
+            self.pixmap.width() as f32 / self.scale,
+            self.pixmap.height() as f32 / self.scale,
+        )
+    }
+}
+
+/// A text to draw: its glyphs' outlines as one path, and the glyphs with
+/// no outline as images, placed in user space.
+struct TextRun {
+    path: Option<Path>,
+    images: Vec<GlyphImage>,
+    /// The bounds of everything drawn, user space.
+    bounds: Option<Rect>,
+}
+
+impl TextRun {
+    fn is_empty(&self) -> bool {
+        self.path.is_none() && self.images.is_empty()
+    }
+
+    /// A run of one rectangle (for `fillRect`).
+    fn rect(rect: Rect) -> Self {
+        TextRun {
+            path: Some(PathBuilder::from_rect(rect)),
+            images: Vec::new(),
+            bounds: Some(rect),
+        }
+    }
+}
+
+/// What a laid-out line draws at `origin` under `transform`: every glyph's
+/// outline appended to one path (to fill in one pass), and the glyphs with
+/// no outline (color emoji, bitmap strikes) as images scaled for the
+/// device, a mask colored through `paint`.
+fn build_text_run(
+    font_system: &mut FontSystem,
+    scale: &mut ScaleContext,
+    line: &LayoutLine,
+    origin: Point,
+    transform: Transform,
+    paint: &PaintStyle,
+) -> TextRun {
+    let device = DeviceScale::of(transform);
+    let bitmap_scale = device.for_bitmaps(transform);
+    let mut builder = PathBuilder::new();
+    let mut images = Vec::new();
+    let mut bounds = None;
+
+    for glyph in &line.glyphs {
+        let pen = Point::from_xy(
+            origin.x + glyph.x + glyph.font_size * glyph.x_offset,
+            origin.y + glyph.y - glyph.font_size * glyph.y_offset,
+        );
+        let Some(face) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
+            continue;
+        };
+        let swash = face.as_swash();
+        // A color glyph first, as an image at the device's scale: a bitmap
+        // font's emoji carries a placeholder outline too, which must not win.
+        let (color, bitmaps) = {
+            let scaler = scaler_for(scale, swash, glyph.font_weight, glyph.font_size);
+            (
+                scaler.has_color_outlines() || scaler.has_color_bitmaps(),
+                scaler.has_bitmaps(),
+            )
+        };
+        if color {
+            let size = (glyph.font_size * bitmap_scale).max(1.0);
+            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
+            let image = Render::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+            ])
+            .format(Format::Alpha)
+            .render(&mut image_scaler, glyph.glyph_id);
+            if let Some(image) = image
+                && let Some(glyph_image) = glyph_image(&image, paint, pen, size / glyph.font_size)
+            {
+                include(&mut bounds, glyph_image.bounds());
+                images.push(glyph_image);
+                continue;
+            }
+        }
+        // The glyph's own outline, as vectors.
+        let fake_italic = glyph.cache_key_flags.contains(CacheKeyFlags::FAKE_ITALIC);
+        {
+            let mut scaler = scaler_for(scale, swash, glyph.font_weight, glyph.font_size);
+            if let Some(outline) = scaler.scale_outline(glyph.glyph_id)
+                && append_outline(&mut builder, outline.path(), pen, fake_italic)
+            {
+                continue;
+            }
+        }
+        // An alpha bitmap strike, as an image colored through the paint.
+        if bitmaps {
+            let size = (glyph.font_size * bitmap_scale).max(1.0);
+            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
+            let image = Render::new(&[Source::Bitmap(StrikeWith::BestFit)])
+                .format(Format::Alpha)
+                .render(&mut image_scaler, glyph.glyph_id);
+            if let Some(image) = image
+                && let Some(glyph_image) = glyph_image(&image, paint, pen, size / glyph.font_size)
+            {
+                include(&mut bounds, glyph_image.bounds());
+                images.push(glyph_image);
+            }
+        }
+    }
+    let path = builder.finish();
+    include(&mut bounds, path.as_ref().map(Path::bounds));
+    TextRun {
+        path,
+        images,
+        bounds,
+    }
+}
+
+/// A scaler of `font` at `size` pixels, unhinted (the outlines are
+/// transformed later), at `weight` along the variable axis where there is
+/// one.
+fn scaler_for<'a>(
+    scale: &'a mut ScaleContext,
+    font: swash::FontRef<'a>,
+    weight: Weight,
+    size: f32,
+) -> swash::scale::Scaler<'a> {
+    let mut builder = scale.builder(font).size(size).hint(false);
+    if let Some(axis) = font.variations().find_by_tag(WGHT) {
+        let value = f32::from(weight.0).clamp(axis.min_value(), axis.max_value());
+        builder = builder.normalized_coords(font.variations().normalized_coords([(WGHT, value)]));
+    }
+    builder.build()
+}
+
+/// `outline`'s commands appended to `builder`, moved to `pen` and turned
+/// y-down (swash's outlines are y-up), leaning right by the 14° of a
+/// synthesized italic when `fake_italic`; whether any was appended.
+fn append_outline(
+    builder: &mut PathBuilder,
+    outline: impl PathData,
+    pen: Point,
+    fake_italic: bool,
+) -> bool {
+    const TAN_14: f32 = 0.249_328;
+    let point = |p: swash::zeno::Point| {
+        let lean = if fake_italic { p.y * TAN_14 } else { 0.0 };
+        Point::from_xy(pen.x + p.x + lean, pen.y - p.y)
+    };
+    let mut appended = false;
+    for command in outline.commands() {
+        appended = true;
+        match command {
+            Command::MoveTo(p) => {
+                let p = point(p);
+                builder.move_to(p.x, p.y);
+            }
+            Command::LineTo(p) => {
+                let p = point(p);
+                builder.line_to(p.x, p.y);
+            }
+            Command::QuadTo(c, p) => {
+                let (c, p) = (point(c), point(p));
+                builder.quad_to(c.x, c.y, p.x, p.y);
+            }
+            Command::CurveTo(c1, c2, p) => {
+                let (c1, c2, p) = (point(c1), point(c2), point(p));
+                builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
+            }
+            Command::Close => builder.close(),
+        }
+    }
+    appended
+}
+
+/// An image glyph placed for drawing: its pixels premultiplied (a color
+/// glyph's own colors, a mask's coverage through `paint`), scaled by
+/// `scale` pixels per user unit from `pen`. `None` for an image with no
+/// pixels.
+fn glyph_image(
+    image: &swash::scale::image::Image,
+    paint: &PaintStyle,
+    pen: Point,
+    scale: f32,
+) -> Option<GlyphImage> {
+    let pixmap = bitmap_pixmap(image, paint, pen, scale)?;
+    Some(GlyphImage {
+        pixmap,
+        scale,
+        left: image.placement.left as f32,
+        top: image.placement.top as f32,
+        pen,
+    })
+}
+
+/// An image glyph as `tiny-skia` pixels, premultiplied: a color glyph's
+/// own colors, or a mask's coverage through `paint`, sampled where the
+/// device puts each of its pixels (`scale` pixels per user unit from `pen`).
+fn bitmap_pixmap(
+    image: &swash::scale::image::Image,
+    paint: &PaintStyle,
+    pen: Point,
+    scale: f32,
+) -> Option<Pixmap> {
+    let (width, height) = (image.placement.width, image.placement.height);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    match image.content {
+        Content::Color => {
+            for px in image.data.as_chunks::<4>().0 {
+                let [r, g, b, alpha] = *px;
+                data.extend_from_slice(&[
+                    at_alpha(r, alpha),
+                    at_alpha(g, alpha),
+                    at_alpha(b, alpha),
+                    alpha,
+                ]);
+            }
+        }
+        Content::Mask => {
+            for (index, mask) in image.data.iter().enumerate() {
+                let (x, y) = (index % width as usize, index / width as usize);
+                let user = Point::from_xy(
+                    pen.x + (image.placement.left as f32 + x as f32 + 0.5) / scale,
+                    pen.y + (-(image.placement.top as f32) + y as f32 + 0.5) / scale,
+                );
+                let mut sampled = paint.sample(user.x, user.y);
+                sampled.apply_opacity(f32::from(*mask) / 255.0);
+                let px = sampled.premultiply().to_color_u8();
+                data.extend_from_slice(&[px.red(), px.green(), px.blue(), px.alpha()]);
+            }
+        }
+        Content::SubpixelMask => return None,
+    }
+    Pixmap::from_vec(data, IntSize::from_wh(width, height)?)
+}
+
+/// Draws `run` into `pixmap` under `transform`: its path filled with
+/// `paint`, or stroked with it when `stroke` is given; its images blitted
+/// (a fill's: a stroke is of an outline, which an image has none of).
+fn paint_run(
+    pixmap: &mut Pixmap,
+    run: &TextRun,
+    transform: Transform,
+    paint: &PaintStyle,
+    stroke: Option<&Stroke>,
+) {
+    if let Some(path) = &run.path
+        && !paint.is_invisible()
+    {
+        match stroke {
+            None => pixmap.fill_path(path, &paint.paint(), FillRule::Winding, transform, None),
+            Some(stroke) => pixmap.stroke_path(path, &paint.paint(), stroke, transform, None),
+        }
+    }
+    if stroke.is_some() {
+        return;
+    }
+    let device = DeviceScale::of(transform);
+    for image in &run.images {
+        let blit = device.is_uniform(transform)
+            && (image.scale - device.x).abs() <= 0.001 * image.scale.max(1.0);
+        if blit {
+            // One image pixel per device pixel: where the transform puts the glyph.
+            let mut at = image.pen;
+            transform.map_point(&mut at);
+            pixmap.draw_pixmap(
+                (at.x + image.left).round() as i32,
+                (at.y - image.top).round() as i32,
+                image.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        } else {
+            // The image is in pixels of `scale` per user unit: so mapped into user
+            // space, then by the transform (tiny-skia's `pre_` applies first).
+            let ts = transform
+                .pre_scale(1.0 / image.scale, 1.0 / image.scale)
+                .pre_translate(
+                    image.pen.x * image.scale + image.left,
+                    image.pen.y * image.scale - image.top,
+                );
+            pixmap.draw_pixmap(
+                0,
+                0,
+                image.pixmap.as_ref(),
+                &PixmapPaint::default(),
+                ts,
+                None,
+            );
+        }
+    }
+}
+
+// --- The shadow ------------------------------------------------------------------------------
+
+/// The widths of the three boxes whose passes approximate a Gaussian of
+/// standard deviation `sigma` (the classic three-box filter: a box of
+/// width `w` has the variance of `(w² - 1) / 12`).
+fn box_widths(sigma: f32) -> [usize; 3] {
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return [1; 3];
+    }
+    const N: f32 = 3.0;
+    let ideal = (12.0 * sigma * sigma / N + 1.0).sqrt();
+    let mut lower = ideal.floor() as i64;
+    if lower % 2 == 0 {
+        lower -= 1;
+    }
+    let lower = lower.max(1) as usize;
+    let upper = lower + 2;
+    let lower_count =
+        (12.0 * sigma * sigma - N * lower as f32 * lower as f32 - 4.0 * N * lower as f32 - 3.0 * N)
+            / (-4.0 * lower as f32 - 4.0);
+    let lower_count = lower_count.round().clamp(0.0, N) as usize;
+    std::array::from_fn(|i| if i < lower_count { lower } else { upper })
+}
+
+/// How far the blur of `sigma` reaches, in pixels.
+fn blur_extent(sigma: f32) -> f32 {
+    box_widths(sigma)
+        .iter()
+        .map(|&w| (w - 1) / 2)
+        .sum::<usize>() as f32
+}
+
+/// Blurs an alpha plane of `width` × `height`, in place: three box passes
+/// each way, as a browser's `shadowBlur` does (its sigma is half the blur).
+fn blur_alpha(data: &mut [u8], width: usize, height: usize, sigma: f32) {
+    let widths = box_widths(sigma);
+    if widths.iter().all(|&w| w == 1) {
+        return;
+    }
+    let mut swapped = data.to_vec();
+    let mut line = vec![0u8; width.max(height)];
+    for radius in widths.iter().map(|&w| (w - 1) / 2).filter(|&r| r > 0) {
+        box_pass(data, &mut swapped, width, height, radius, false, &mut line);
+        box_pass(&swapped, data, width, height, radius, true, &mut line);
+    }
+}
+
+/// One box pass over an alpha plane (`radius` pixels each side, averaged),
+/// down the lines (`vertical`) or across them, with what lies outside the
+/// plane transparent. `line` is scratch, at least the longer side long.
+fn box_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    vertical: bool,
+    line: &mut [u8],
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let window = (radius * 2 + 1) as u32;
+    let (lines, length, stride) = if vertical {
+        (width, height, width)
+    } else {
+        (height, width, 1)
+    };
+    let between = if vertical { 1 } else { width };
+    for l in 0..lines {
+        let start = l * between;
+        for (i, slot) in line.iter_mut().enumerate().take(length) {
+            *slot = src[start + i * stride];
+        }
+        let mut sum: u32 = line[..(radius + 1).min(length)]
+            .iter()
+            .map(|&v| u32::from(v))
+            .sum();
+        for i in 0..length {
+            dst[start + i * stride] = (sum / window) as u8;
+            if i + radius + 1 < length {
+                sum += u32::from(line[i + radius + 1]);
+            }
+            if i >= radius {
+                sum -= u32::from(line[i - radius]);
+            }
+        }
+    }
+}
+
+/// Where a shadow of a shape within `bounds` (user space), drawn under
+/// `transform` and offset by `offset` device pixels, can show on a canvas
+/// of `size`: the top left and size of the plane to render it in, which
+/// holds the shape and the blur's reach (`pad`) around it, and no more of
+/// it than lies that close to the canvas. `None` when nothing shows.
+fn shadow_region(
+    bounds: Rect,
+    transform: Transform,
+    offset: (f32, f32),
+    pad: f32,
+    size: (f32, f32),
+) -> Option<(i32, i32, u32, u32)> {
+    let mut corners = [
+        Point::from_xy(bounds.left(), bounds.top()),
+        Point::from_xy(bounds.right(), bounds.top()),
+        Point::from_xy(bounds.left(), bounds.bottom()),
+        Point::from_xy(bounds.right(), bounds.bottom()),
+    ];
+    for corner in &mut corners {
+        transform.map_point(corner);
+    }
+    let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for corner in corners {
+        left = left.min(corner.x);
+        top = top.min(corner.y);
+        right = right.max(corner.x);
+        bottom = bottom.max(corner.y);
+    }
+    if ![left, top, right, bottom].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    left += offset.0 - pad;
+    top += offset.1 - pad;
+    right += offset.0 + pad;
+    bottom += offset.1 + pad;
+    // No further than a blur's reach outside the canvas matters.
+    left = left.max(-pad);
+    top = top.max(-pad);
+    right = right.min(size.0 + pad);
+    bottom = bottom.min(size.1 + pad);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let (x, y) = (left.floor() as i32, top.floor() as i32);
+    Some((
+        x,
+        y,
+        (right.ceil() as i32 - x) as u32,
+        (bottom.ceil() as i32 - y) as u32,
+    ))
+}
+
+/// A shadow: `color` wherever `alpha` is, premultiplied.
+fn shadow_pixmap(alpha: &[u8], width: u32, height: u32, color: Rgba) -> Option<Pixmap> {
+    let base = ColorU8::from_rgba(color[0], color[1], color[2], color[3]).premultiply();
+    let mut data = Vec::with_capacity(alpha.len() * 4);
+    for &alpha in alpha {
+        for channel in [
+            at_alpha(base.red(), alpha),
+            at_alpha(base.green(), alpha),
+            at_alpha(base.blue(), alpha),
+            at_alpha(base.alpha(), alpha),
+        ] {
+            data.push(channel);
+        }
+    }
+    Pixmap::from_vec(data, IntSize::from_wh(width, height)?)
+}
+
+// --- The canvas ------------------------------------------------------------------------------
+
+/// A Canvas 2D context for text: a canvas of RGBA pixels (premultiplied,
+/// rows from the top) and the Canvas 2D drawing state a text needs, drawn
+/// into synchronously, in Rust.
+#[class]
+pub struct NativeCanvas2D {
+    width: u32,
+    height: u32,
+    pixmap: Option<Pixmap>,
+    state: CanvasState,
+    stack: Vec<CanvasState>,
+    scale: ScaleContext,
+}
+
+#[class]
+impl NativeCanvas2D {
+    /// A canvas of `width` × `height` pixels, transparent; a 0 × 0 one
+    /// draws nothing until resized.
+    pub fn new(width: u32, height: u32) -> Self {
+        NativeCanvas2D {
+            width,
+            height,
+            pixmap: Pixmap::new(width, height),
+            state: CanvasState::default(),
+            stack: Vec::new(),
+            scale: ScaleContext::new(),
+        }
+    }
+
+    /// Its width in pixels.
+    #[getter]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Its height in pixels.
+    #[getter]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Resizes to `width` × `height` pixels, transparent again, and resets
+    /// the drawing state and the transform stack, as setting a canvas's
+    /// size does.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.pixmap = Pixmap::new(width, height);
+        self.state = CanvasState::default();
+        self.stack.clear();
+    }
+
+    /// Saves the drawing state (the transform, the font and text settings,
+    /// the paints, the stroke and the shadow) onto the stack.
+    pub fn save(&mut self) {
+        self.stack.push(self.state.clone());
+    }
+
+    /// Restores the drawing state last saved; nothing when none was.
+    pub fn restore(&mut self) {
+        if let Some(state) = self.stack.pop() {
+            self.state = state;
+        }
+    }
+
+    /// The transform as the identity again (the rest of the state kept).
+    pub fn reset_transform(&mut self) {
+        self.state.transform = Transform::identity();
+    }
+
+    /// Scales the transform by `sx` and `sy` (a non-finite pair is ignored).
+    pub fn scale(&mut self, sx: f64, sy: f64) {
+        if let (Some(sx), Some(sy)) = (finite(sx), finite(sy)) {
+            self.state.transform = self.state.transform.pre_scale(sx, sy);
+        }
+    }
+
+    /// Translates the transform by `x` and `y` (a non-finite pair is ignored).
+    pub fn translate(&mut self, x: f64, y: f64) {
+        if let (Some(x), Some(y)) = (finite(x), finite(y)) {
+            self.state.transform = self.state.transform.pre_translate(x, y);
+        }
+    }
+
+    /// Sets the transform to the matrix `[a c e; b d f]` of `setTransform`
+    /// (a non-finite one is ignored).
+    pub fn set_transform(&mut self, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+        if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+            finite(a),
+            finite(b),
+            finite(c),
+            finite(d),
+            finite(e),
+            finite(f),
+        ) {
+            self.state.transform = Transform::from_row(a, b, c, d, e, f);
+        }
+    }
+
+    /// The `font` shorthand the text is set in (`italic bold 24px
+    /// "PingFang SC", Arial, sans-serif`, `600 16px sans-serif`); an
+    /// invalid one is ignored, the previous font kept, as a canvas does.
+    /// The families are tried in order: the first installed sets the text,
+    /// and a character none has (a CJK one, an emoji) is found by script,
+    /// as browsers fall back.
+    pub fn set_font(&mut self, font: String) {
+        if let Some(spec) = FontSpec::parse(&font) {
+            self.state.font = spec;
+        }
+    }
+
+    /// The `font` as last set, written out in full (`400 24px "Arial"`,
+    /// `italic 700 24px "PingFang SC", "Arial", system-ui`).
+    #[getter]
+    pub fn font(&self) -> String {
+        self.state.font.to_css()
+    }
+
+    /// `textBaseline`: `alphabetic` (the default), `top`, `hanging`,
+    /// `middle`, `ideographic` or `bottom`; another value is ignored.
+    pub fn set_text_baseline(&mut self, baseline: String) {
+        if let Some(baseline) = TextBaseline::parse(&baseline) {
+            self.state.text_baseline = baseline;
+        }
+    }
+
+    /// The `textBaseline` (as CSS names it).
+    #[getter]
+    pub fn text_baseline(&self) -> String {
+        self.state.text_baseline.name().to_owned()
+    }
+
+    /// `textAlign`: `start` (the default), `end`, `left`, `right` or
+    /// `center`; another value is ignored. (`start` and `end` are `left`
+    /// and `right`: text is left to right.)
+    pub fn set_text_align(&mut self, align: String) {
+        if let Some(align) = TextAlign::parse(&align) {
+            self.state.text_align = align;
+        }
+    }
+
+    /// The `textAlign`.
+    #[getter]
+    pub fn text_align(&self) -> String {
+        self.state.text_align.name().to_owned()
+    }
+
+    /// `fillStyle` as a CSS color (`#f0a`, `#11223380`, `rgb(10, 20, 30)`,
+    /// `rgba(10, 20, 30, 0.5)`, `red`, `transparent`); an invalid one is
+    /// ignored.
+    pub fn set_fill_color(&mut self, css: String) {
+        if let Some(rgba) = parse_color(&css) {
+            self.state.fill = PaintStyle::Solid(rgba);
+        }
+    }
+
+    /// `fillStyle` as a gradient, from its JSON: `{ kind: "linear", x0,
+    /// y0, x1, y1, stops: [{ offset, color }] }` or `{ kind: "radial", x0,
+    /// y0, r0, x1, y1, r1, stops }`, in user space (the transform maps
+    /// them when drawing). Throws when the JSON is not a gradient, a stop
+    /// has no CSS color or a radius is negative.
+    pub fn set_fill_gradient(&mut self, desc_json: String) -> Result<(), String> {
+        let gradient = PaintStyle::parse_gradient(&desc_json)?;
+        self.state.fill = gradient;
+        Ok(())
+    }
+
+    /// `strokeStyle` as a CSS color; an invalid one is ignored.
+    pub fn set_stroke_color(&mut self, css: String) {
+        if let Some(rgba) = parse_color(&css) {
+            self.state.stroke = PaintStyle::Solid(rgba);
+        }
+    }
+
+    /// `strokeStyle` as a gradient (as `setFillGradient` takes one).
+    pub fn set_stroke_gradient(&mut self, desc_json: String) -> Result<(), String> {
+        let gradient = PaintStyle::parse_gradient(&desc_json)?;
+        self.state.stroke = gradient;
+        Ok(())
+    }
+
+    /// `lineWidth` for `strokeText`: positive, else ignored (the default
+    /// is 1).
+    pub fn set_line_width(&mut self, width: f64) {
+        if let Some(width) = finite(width).filter(|width| *width > 0.0) {
+            self.state.line_width = width;
+        }
+    }
+
+    /// `lineCap`: `butt` (the default), `round` or `square`; another is ignored.
+    pub fn set_line_cap(&mut self, cap: String) {
+        match cap.as_str() {
+            "butt" => self.state.line_cap = LineCap::Butt,
+            "round" => self.state.line_cap = LineCap::Round,
+            "square" => self.state.line_cap = LineCap::Square,
+            _ => {}
+        }
+    }
+
+    /// `lineJoin`: `miter` (the default), `round` or `bevel`; another is
+    /// ignored.
+    pub fn set_line_join(&mut self, join: String) {
+        match join.as_str() {
+            "miter" => self.state.line_join = LineJoin::Miter,
+            "round" => self.state.line_join = LineJoin::Round,
+            "bevel" => self.state.line_join = LineJoin::Bevel,
+            _ => {}
+        }
+    }
+
+    /// `miterLimit`: positive, else ignored (the default is 10).
+    pub fn set_miter_limit(&mut self, limit: f64) {
+        if let Some(limit) = finite(limit).filter(|limit| *limit > 0.0) {
+            self.state.miter_limit = limit;
+        }
+    }
+
+    /// The shadow every drawing casts: of `color` (a CSS color; an
+    /// invalid one keeps the previous color), blurred by `blur` pixels
+    /// (a negative blur is none), `offset_x` and `offset_y` device pixels
+    /// down and right of the drawing (not transformed). A transparent
+    /// color casts none.
+    pub fn set_shadow(&mut self, color: String, blur: f64, offset_x: f64, offset_y: f64) {
+        if let Some(rgba) = parse_color(&color) {
+            self.state.shadow_color = rgba;
+        }
+        self.state.shadow_blur = finite(blur).map_or(0.0, |blur| blur.max(0.0));
+        self.state.shadow_offset_x = finite(offset_x).unwrap_or(0.0);
+        self.state.shadow_offset_y = finite(offset_y).unwrap_or(0.0);
+    }
+
+    /// `letterSpacing` in pixels: added after every glyph, the last one
+    /// too, as browsers do (so PixiJS, which measures a width with one
+    /// spacing too many, takes one off). Negative tightens. A non-finite
+    /// value is ignored.
+    pub fn set_letter_spacing(&mut self, px: f64) {
+        if let Some(px) = finite(px) {
+            self.state.letter_spacing = px;
+        }
+    }
+
+    /// The `letterSpacing` in pixels.
+    #[getter]
+    pub fn letter_spacing(&self) -> f64 {
+        f64::from(self.state.letter_spacing)
+    }
+
+    /// Clears a rectangle of the canvas to transparent, under the
+    /// transform (a negative size clears nothing).
+    pub fn clear_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        let Some(rect) = rect_from(x, y, w, h) else {
+            return;
+        };
+        let transform = self.state.transform;
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        let path = PathBuilder::from_rect(rect);
+        let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height()) else {
+            return;
+        };
+        mask.fill_path(&path, FillRule::Winding, true, transform);
+        let pixels = pixmap.data_mut();
+        for (px, coverage) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(mask.data()) {
+            let keep = f32::from(255 - coverage) / 255.0;
+            for channel in px {
+                *channel = (f32::from(*channel) * keep).round() as u8;
+            }
+        }
+    }
+
+    /// Fills a rectangle with `fillStyle`, casting the shadow (a negative
+    /// size fills nothing).
+    pub fn fill_rect(&mut self, x: f64, y: f64, w: f64, h: f64) {
+        let Some(rect) = rect_from(x, y, w, h) else {
+            return;
+        };
+        let paint = self.state.fill.clone();
+        self.draw_run(&TextRun::rect(rect), &paint, None);
+    }
+
+    /// Measures `text` as `fillText` would draw it, in user space (the
+    /// transform does not apply), as `TextMetrics` JSON: `{ width,
+    /// actualBoundingBoxAscent, actualBoundingBoxDescent,
+    /// actualBoundingBoxLeft, actualBoundingBoxRight, fontBoundingBoxAscent,
+    /// fontBoundingBoxDescent }`. The ascent and descent are from the
+    /// `textBaseline` line to the ink (positive away from it); the left and
+    /// right from the `textAlign` point to the ink; the font box's from the
+    /// baseline line to the font's top and bottom. `width` is the advance,
+    /// letter spacing after the last glyph included.
+    pub fn measure_text(&self, text: String) -> String {
+        let text = canvas_text(&text);
+        let metrics = self.measure(&text);
+        json!({
+            "width": f64::from(metrics.width),
+            "actualBoundingBoxAscent": f64::from(metrics.ascent),
+            "actualBoundingBoxDescent": f64::from(metrics.descent),
+            "actualBoundingBoxLeft": f64::from(metrics.left),
+            "actualBoundingBoxRight": f64::from(metrics.right),
+            "fontBoundingBoxAscent": f64::from(metrics.font_ascent),
+            "fontBoundingBoxDescent": f64::from(metrics.font_descent),
+        })
+        .to_string()
+    }
+
+    /// Fills `text` at `(x, y)` with `fillStyle`: shaped in the font, its
+    /// glyphs' outlines filled under the transform, `textAlign` and
+    /// `textBaseline` placing it, casting the shadow.
+    pub fn fill_text(&mut self, text: String, x: f64, y: f64) {
+        self.draw_text(&text, x, y, false);
+    }
+
+    /// Strokes `text` at `(x, y)` with `strokeStyle` and the line
+    /// settings, as `fillText` places it and casts the shadow. (A glyph
+    /// with no outline, a color emoji, is not stroked.)
+    pub fn stroke_text(&mut self, text: String, x: f64, y: f64) {
+        self.draw_text(&text, x, y, true);
+    }
+
+    /// The pixels as straight (unpremultiplied) RGBA8, rows from the top:
+    /// what `getImageData` reads. Empty for a 0 × 0 canvas.
+    pub fn rgba(&self) -> Vec<u8> {
+        let Some(pixmap) = &self.pixmap else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(pixmap.data().len());
+        for px in pixmap.pixels() {
+            let px = px.demultiply();
+            out.extend_from_slice(&[px.red(), px.green(), px.blue(), px.alpha()]);
+        }
+        out
+    }
+
+    /// Registers a font from its bytes (a TrueType, OpenType or WOFF file,
+    /// or a collection), for `font` to name by family; the number of faces
+    /// loaded. Throws when the bytes are no font.
+    pub fn register_font(bytes: Vec<u8>) -> Result<u32, String> {
+        let mut font_system = font_system();
+        let db = font_system.db_mut();
+        let before = db.len();
+        db.load_font_data(bytes);
+        let loaded = db.len() - before;
+        (loaded > 0).then_some(loaded as u32).ok_or_else(|| {
+            "the bytes are not a font (TrueType, OpenType or a collection), or are broken"
+                .to_owned()
+        })
+    }
+
+    /// Whether the machine's fonts were found (one without any needs
+    /// `registerFont`).
+    pub fn has_system_fonts() -> bool {
+        !font_system().db().is_empty()
+    }
+
+    /// The installed families, sorted, for `font` to name.
+    pub fn font_families() -> Vec<String> {
+        let font_system = font_system();
+        let mut names: Vec<String> = font_system
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+}
+
+/// The measurements of a text (see [`NativeCanvas2D::measure_text`]).
+struct TextMetrics {
+    width: f32,
+    ascent: f32,
+    descent: f32,
+    left: f32,
+    right: f32,
+    font_ascent: f32,
+    font_descent: f32,
+}
+
+impl NativeCanvas2D {
+    /// The pixels as `tiny-skia` keeps them: premultiplied RGBA8, rows from
+    /// the top, with the size; `Err` for a 0 × 0 canvas.
+    pub(crate) fn pixels(&self) -> Result<(&[u8], (u32, u32)), String> {
+        match &self.pixmap {
+            Some(pixmap) if pixmap.width() > 0 && pixmap.height() > 0 => {
+                Ok((pixmap.data(), (pixmap.width(), pixmap.height())))
+            }
+            _ => Err("the canvas is 0 × 0: nothing to copy".to_owned()),
+        }
+    }
+
+    /// `text` measured at the origin (see [`Self::measure_text`]).
+    fn measure(&self, text: &str) -> TextMetrics {
+        let state = &self.state;
+        let mut font_system = font_system();
+        let mut scale = ScaleContext::new();
+        let shaped = shape_text(&mut font_system, text, &state.font, state.letter_spacing);
+        let shift = state.text_align.shift(shaped.line.w);
+        let run = build_text_run(
+            &mut font_system,
+            &mut scale,
+            &shaped.line,
+            Point::from_xy(shift, 0.0),
+            Transform::identity(),
+            &state.fill,
+        );
+        let baseline = state.text_baseline.offset(shaped.ascent, shaped.descent);
+        // The ink sits where it does from the alphabetic baseline; the baseline
+        // line `textBaseline` names is `baseline` below it (negative: above).
+        let ink = run
+            .bounds
+            .unwrap_or_else(|| Rect::from_ltrb(0.0, 0.0, 0.0, 0.0).unwrap());
+        TextMetrics {
+            width: shaped.line.w,
+            ascent: -ink.top() - baseline,
+            descent: ink.bottom() + baseline,
+            left: -ink.left(),
+            right: ink.right(),
+            font_ascent: shaped.ascent - baseline,
+            font_descent: shaped.descent + baseline,
+        }
+    }
+
+    /// `text` drawn at `(x, y)`, stroked when `stroke`.
+    fn draw_text(&mut self, text: &str, x: f64, y: f64, stroke: bool) {
+        if self.pixmap.is_none() {
+            return;
+        }
+        let text = canvas_text(text);
+        let paint = if stroke {
+            self.state.stroke.clone()
+        } else {
+            self.state.fill.clone()
+        };
+        if paint.is_invisible() && self.state.shadow_color[3] == 0 {
+            return;
+        }
+        let mut font_system = font_system();
+        let state = &self.state;
+        let shaped = shape_text(&mut font_system, &text, &state.font, state.letter_spacing);
+        let shift = state.text_align.shift(shaped.line.w);
+        // `y` is the `textBaseline` line: the alphabetic baseline sits `offset`
+        // below it.
+        let offset = state.text_baseline.offset(shaped.ascent, shaped.descent);
+        let run = build_text_run(
+            &mut font_system,
+            &mut self.scale,
+            &shaped.line,
+            Point::from_xy(x as f32 + shift, y as f32 + offset),
+            state.transform,
+            &paint,
+        );
+        if run.is_empty() {
+            return;
+        }
+        let stroke = stroke.then(|| state.stroke());
+        self.draw_run(&run, &paint, stroke.as_ref());
+    }
+
+    /// Draws `run` with `paint` (stroked when `stroke`), casting the shadow
+    /// first: the silhouette is rendered apart, under the transform and the
+    /// offset (which are device pixels, not transformed), blurred, tinted
+    /// and composited. It is rendered where the offset puts it on the
+    /// canvas, so a drawing far off it (a text PixiJS lifts by its shadow's
+    /// distance) still casts its shadow on it.
+    fn draw_run(&mut self, run: &TextRun, paint: &PaintStyle, stroke: Option<&Stroke>) {
+        let NativeCanvas2D {
+            pixmap: Some(pixmap),
+            state,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let Some(bounds) = run.bounds else {
+            return;
+        };
+        if state.shadow_color[3] > 0 {
+            let sigma = state.shadow_blur / 2.0;
+            let pad = blur_extent(sigma) + 1.0;
+            let region = shadow_region(
+                bounds,
+                state.transform,
+                (state.shadow_offset_x, state.shadow_offset_y),
+                pad,
+                (pixmap.width() as f32, pixmap.height() as f32),
+            );
+            if let Some((x, y, width, height)) = region
+                && let Some(mut plane) = Pixmap::new(width, height)
+            {
+                let transform = state.transform.post_translate(
+                    state.shadow_offset_x - x as f32,
+                    state.shadow_offset_y - y as f32,
+                );
+                paint_run(
+                    &mut plane,
+                    run,
+                    transform,
+                    &PaintStyle::Solid(BLACK),
+                    stroke,
+                );
+                let mut alpha: Vec<u8> = plane.pixels().iter().map(|px| px.alpha()).collect();
+                blur_alpha(&mut alpha, width as usize, height as usize, sigma);
+                if let Some(shadow) = shadow_pixmap(&alpha, width, height, state.shadow_color) {
+                    pixmap.draw_pixmap(
+                        x,
+                        y,
+                        shadow.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+        paint_run(pixmap, run, state.transform, paint, stroke);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    /// A canvas with a font, 32px Arial unless said (a font every Mac has,
+    /// whose metrics these tests lean on: 2048 units per em, rising 1854
+    /// and sinking 434).
+    fn canvas(width: u32, height: u32, font: &str) -> NativeCanvas2D {
+        let mut canvas = NativeCanvas2D::new(width, height);
+        canvas.set_font(font.to_owned());
+        canvas
+    }
+
+    /// `text` measured, parsed.
+    fn measured(canvas: &NativeCanvas2D, text: &str) -> Value {
+        serde_json::from_str(&canvas.measure_text(text.to_owned())).expect("JSON")
+    }
+
+    fn metric(metrics: &Value, name: &str) -> f32 {
+        metrics[name].as_f64().expect("a number") as f32
+    }
+
+    fn near(a: f32, b: f32, tolerance: f32) -> bool {
+        (a - b).abs() <= tolerance
+    }
+
+    fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * width + x) * 4) as usize;
+        rgba[at..at + 4].try_into().expect("four bytes")
+    }
+
+    /// The bounds of the pixels at least half covered, in pixel coordinates
+    /// (`left`, `top`, `right`, `bottom`, the edges outside the pixels):
+    /// `None` when no pixel is.
+    fn ink(rgba: &[u8], width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
+        let mut bounds: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..height {
+            for x in 0..width {
+                if pixel(rgba, width, x, y)[3] < 128 {
+                    continue;
+                }
+                bounds = Some(match bounds {
+                    None => (x, y, x, y),
+                    Some((l, t, r, b)) => (l.min(x), t.min(y), r.max(x), b.max(y)),
+                });
+            }
+        }
+        bounds.map(|(l, t, r, b)| (l as f32, t as f32, r as f32 + 1.0, b as f32 + 1.0))
+    }
+
+    fn count(rgba: &[u8], keep: impl Fn(u8) -> bool) -> usize {
+        rgba.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| keep(px[3]))
+            .count()
+    }
+
+    // --- Fonts and colors -----------------------------------------------------------------------
+
+    /// The machine's fonts are found, with the ones the tests set text in.
+    #[test]
+    fn the_system_fonts_are_found() {
+        assert!(NativeCanvas2D::has_system_fonts());
+        let families = NativeCanvas2D::font_families();
+        for family in ["Arial", "Helvetica", "Menlo", "Apple Color Emoji"] {
+            assert!(
+                families.iter().any(|f| f == family),
+                "{family} is installed: {} families",
+                families.len()
+            );
+        }
+    }
+
+    /// The `font` shorthand: style, weight, size (with its units) and the
+    /// family list, as PixiJS and a page write it; what is invalid is no font.
+    #[test]
+    fn the_font_shorthand_is_parsed() {
+        let named = |name: &str| FontFamily::Named(name.to_owned());
+        let spec = FontSpec::parse("italic bold 24px 'PingFang SC', Arial, sans-serif").unwrap();
+        assert_eq!(
+            spec,
+            FontSpec {
+                style: Style::Italic,
+                weight: 700,
+                size: 24.0,
+                families: vec![named("PingFang SC"), named("Arial"), FontFamily::System],
+            }
+        );
+        assert_eq!(
+            spec.to_css(),
+            "italic 700 24px \"PingFang SC\", \"Arial\", system-ui"
+        );
+        let spec = FontSpec::parse("600 16px sans-serif").unwrap();
+        assert_eq!(
+            (spec.style, spec.weight, spec.size),
+            (Style::Normal, 600, 16.0)
+        );
+        assert_eq!(spec.families, vec![FontFamily::System]);
+        // PixiJS's own string, an empty fontVariant leaving two spaces.
+        let spec =
+            FontSpec::parse("normal  400 26px \"Arial\",\"Helvetica Neue\",sans-serif").unwrap();
+        assert_eq!((spec.weight, spec.size), (400, 26.0));
+        assert_eq!(
+            spec.families,
+            vec![named("Arial"), named("Helvetica Neue"), FontFamily::System]
+        );
+        assert_eq!(
+            FontSpec::parse("oblique 300 12px/1.5 monospace").unwrap(),
+            FontSpec {
+                style: Style::Italic,
+                weight: 300,
+                size: 12.0,
+                families: vec![FontFamily::Monospace],
+            }
+        );
+        assert_eq!(FontSpec::parse("bold 1.5rem serif").unwrap().size, 24.0);
+        assert!(near(
+            FontSpec::parse("10pt system-ui").unwrap().size,
+            40.0 / 3.0,
+            0.001
+        ));
+        assert_eq!(
+            FontSpec::parse("small-caps 12px Arial").unwrap().weight,
+            400
+        );
+        assert_eq!(
+            FontSpec::default(),
+            FontSpec {
+                style: Style::Normal,
+                weight: 400,
+                size: 10.0,
+                families: vec![FontFamily::System],
+            }
+        );
+        for invalid in [
+            "",
+            "24px",
+            "garbage",
+            "italic",
+            "24 Arial",
+            "bold 24px",
+            "0px Arial",
+            "12px",
+            "italic 12px/",
+        ] {
+            assert!(FontSpec::parse(invalid).is_none(), "{invalid:?}");
+        }
+    }
+
+    /// A `font` that is invalid is ignored, the previous one kept; so is a
+    /// baseline, an alignment or a line setting that is not one.
+    #[test]
+    fn invalid_settings_are_ignored() {
+        let mut canvas = canvas(8, 8, "400 24px Arial");
+        canvas.set_font("nonsense".to_owned());
+        assert_eq!(canvas.font(), "400 24px \"Arial\"");
+        canvas.set_text_baseline("middle".to_owned());
+        canvas.set_text_baseline("sideways".to_owned());
+        assert_eq!(canvas.text_baseline(), "middle");
+        canvas.set_text_align("right".to_owned());
+        canvas.set_text_align("justified".to_owned());
+        assert_eq!(canvas.text_align(), "right");
+        canvas.set_line_width(3.0);
+        canvas.set_line_width(0.0);
+        canvas.set_line_width(f64::NAN);
+        canvas.set_miter_limit(2.0);
+        canvas.set_miter_limit(-1.0);
+        canvas.set_line_cap("round".to_owned());
+        canvas.set_line_cap("pointy".to_owned());
+        canvas.set_line_join("bevel".to_owned());
+        canvas.set_line_join("sharp".to_owned());
+        canvas.set_letter_spacing(2.5);
+        canvas.set_letter_spacing(f64::INFINITY);
+        assert_eq!(canvas.letter_spacing(), 2.5);
+        // The kept settings show in a stroke: a 3px miter-2 round-cap bevel
+        // stroke of "l" is a hollow bar wider than the 1px one.
+        let stroke = canvas.state.stroke();
+        assert_eq!((stroke.width, stroke.miter_limit), (3.0, 2.0));
+        assert_eq!(
+            (stroke.line_cap, stroke.line_join),
+            (LineCap::Round, LineJoin::Bevel)
+        );
+        assert_eq!(canvas.state.text_align, TextAlign::Right);
+    }
+
+    /// CSS colors: the hex forms, `rgb()` and `rgba()`, the named colors and
+    /// `transparent`; what is not a color keeps the previous style.
+    #[test]
+    fn css_colors_are_parsed() {
+        assert_eq!(parse_color("#f0a"), Some([255, 0, 170, 255]));
+        assert_eq!(parse_color("#112233"), Some([17, 34, 51, 255]));
+        assert_eq!(parse_color("#11223380"), Some([17, 34, 51, 128]));
+        assert_eq!(parse_color("#f0a0"), Some([255, 0, 170, 0]));
+        assert_eq!(parse_color("rgb(10, 20, 30)"), Some([10, 20, 30, 255]));
+        assert_eq!(
+            parse_color("rgba(10, 20, 30, 0.5)"),
+            Some([10, 20, 30, 128])
+        );
+        assert_eq!(parse_color("rgba(10, 20, 30, 0)"), Some([10, 20, 30, 0]));
+        assert_eq!(parse_color("rgb(10 20 30 / 25%)"), Some([10, 20, 30, 64]));
+        assert_eq!(parse_color("black"), Some([0, 0, 0, 255]));
+        assert_eq!(parse_color("Red"), Some([255, 0, 0, 255]));
+        assert_eq!(parse_color("transparent"), Some([0, 0, 0, 0]));
+        assert_eq!(parse_color("hsl(120, 100%, 50%)"), Some([0, 255, 0, 255]));
+        for invalid in ["", "#12345", "not a color", "rgb(1, 2)", "rgb(300, 0, 0"] {
+            assert_eq!(parse_color(invalid), None, "{invalid:?}");
+        }
+        let mut canvas = NativeCanvas2D::new(1, 1);
+        canvas.set_fill_color("red".to_owned());
+        canvas.set_fill_color("blurple".to_owned());
+        canvas.set_stroke_color("#00ff0080".to_owned());
+        canvas.set_stroke_color("#00ff00".to_owned());
+        assert_eq!(canvas.state.fill, PaintStyle::Solid([255, 0, 0, 255]));
+        assert_eq!(canvas.state.stroke, PaintStyle::Solid([0, 255, 0, 255]));
+    }
+
+    /// A gradient's JSON, and what is refused.
+    #[test]
+    fn gradients_are_parsed() {
+        let linear = PaintStyle::parse_gradient(
+            r##"{ "kind": "linear", "x0": 0, "y0": 0, "x1": 100, "y1": 0,
+                "stops": [ { "offset": 0.2, "color": "#f00" }, { "offset": 1.5, "color": "rgba(0,0,255,0.5)" } ] }"##,
+        )
+        .unwrap();
+        assert_eq!(
+            linear,
+            PaintStyle::Linear {
+                start: (0.0, 0.0),
+                end: (100.0, 0.0),
+                stops: vec![
+                    Stop {
+                        offset: 0.2,
+                        color: [255, 0, 0, 255]
+                    },
+                    Stop {
+                        offset: 1.0,
+                        color: [0, 0, 255, 128]
+                    },
+                ],
+            }
+        );
+        let radial = PaintStyle::parse_gradient(
+            r#"{ "kind": "radial", "x0": 50, "y0": 50, "r0": 0, "x1": 50, "y1": 50, "r1": 40,
+                "stops": [{ "offset": 1, "color": "black" }, { "offset": 0, "color": "white" }] }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            radial,
+            PaintStyle::Radial {
+                start: (50.0, 50.0),
+                r0: 0.0,
+                end: (50.0, 50.0),
+                r1: 40.0,
+                stops: vec![
+                    Stop {
+                        offset: 0.0,
+                        color: [255, 255, 255, 255]
+                    },
+                    Stop {
+                        offset: 1.0,
+                        color: BLACK
+                    },
+                ],
+            }
+        );
+        for invalid in [
+            "{}",
+            "{",
+            r#"{ "kind": "linear", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "stops": [] }"#,
+            r#"{ "kind": "linear", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "stops": [{ "offset": 0, "color": "nope" }] }"#,
+            r#"{ "kind": "linear", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "stops": [{ "offset": "0", "color": "red" }] }"#,
+            r#"{ "kind": "radial", "x0": 0, "y0": 0, "r0": -1, "x1": 0, "y1": 0, "r1": 10, "stops": [{ "offset": 0, "color": "red" }] }"#,
+            r#"{ "kind": "conic", "x0": 0 }"#,
+            r#"{ "kind": "linear", "x0": 0, "y0": 0, "x1": 1, "y1": 1, "stops": [{ "offset": 0, "color": "red" }], "extra": 1 }"#,
+        ] {
+            assert!(PaintStyle::parse_gradient(invalid).is_err(), "{invalid}");
+        }
+        let mut canvas = NativeCanvas2D::new(1, 1);
+        canvas.set_fill_gradient(r#"{ "kind": "linear", "x0": 0, "y0": 0, "x1": 10, "y1": 0, "stops": [{ "offset": 0, "color": "red" }] }"#.to_owned()).unwrap();
+        assert!(canvas.set_stroke_gradient("nope".to_owned()).is_err());
+        assert_eq!(canvas.state.stroke, PaintStyle::Solid(BLACK));
+        assert_eq!(
+            canvas.state.fill,
+            PaintStyle::Linear {
+                start: (0.0, 0.0),
+                end: (10.0, 0.0),
+                stops: vec![Stop {
+                    offset: 0.0,
+                    color: [255, 0, 0, 255]
+                }],
+            }
+        );
+        // A paint nothing shows through.
+        assert!(PaintStyle::Solid([1, 2, 3, 0]).is_invisible());
+        assert!(!PaintStyle::Solid([1, 2, 3, 1]).is_invisible());
+        let clear = Stop {
+            offset: 0.0,
+            color: [0, 0, 0, 0],
+        };
+        assert!(
+            PaintStyle::Linear {
+                start: (0.0, 0.0),
+                end: (0.0, 0.0),
+                stops: vec![clear.clone()],
+            }
+            .is_invisible()
+        );
+        assert!(
+            PaintStyle::Linear {
+                start: (0.0, 0.0),
+                end: (1.0, 0.0),
+                stops: vec![clear],
+            }
+            .is_invisible()
+        );
+    }
+
+    // --- Measuring -----------------------------------------------------------------------------
+
+    /// Latin and CJK text measure to their advances, scaling with the size.
+    #[test]
+    fn text_measures_to_its_advance() {
+        let canvas = canvas(8, 8, "32px Arial");
+        let hello = measured(&canvas, "Hello");
+        assert!(
+            near(metric(&hello, "width"), 72.9, 2.5),
+            "Hello at 32px: {}",
+            hello["width"]
+        );
+        // Four em: one CJK glyph each, found by script for Arial.
+        let cjk = measured(&canvas, "你好世界");
+        assert!(near(metric(&cjk, "width"), 128.0, 3.0), "{}", cjk["width"]);
+        assert!(metric(&cjk, "actualBoundingBoxAscent") > 24.0);
+        assert!(metric(&cjk, "actualBoundingBoxDescent") > 2.0);
+        // Twice the size, twice the width and ink.
+        let small = self::canvas(8, 8, "16px Arial");
+        let half = measured(&small, "Hello");
+        assert!(near(
+            metric(&hello, "width") / metric(&half, "width"),
+            2.0,
+            0.02
+        ));
+        assert!(near(
+            metric(&hello, "actualBoundingBoxAscent") / metric(&half, "actualBoundingBoxAscent"),
+            2.0,
+            0.05
+        ));
+        // Arial's box: 1854 up and 434 down of 2048.
+        assert!(
+            near(metric(&hello, "fontBoundingBoxAscent"), 28.96, 0.3),
+            "{}",
+            hello
+        );
+        assert!(near(metric(&hello, "fontBoundingBoxDescent"), 6.78, 0.3));
+        // Nothing measures to nothing.
+        let empty = measured(&canvas, "");
+        for name in [
+            "width",
+            "actualBoundingBoxAscent",
+            "actualBoundingBoxDescent",
+            "actualBoundingBoxLeft",
+            "actualBoundingBoxRight",
+        ] {
+            assert_eq!(metric(&empty, name), 0.0, "{name}");
+        }
+        let spaces = measured(&canvas, "   ");
+        assert!(near(metric(&spaces, "width"), 26.7, 1.0));
+        assert_eq!(metric(&spaces, "actualBoundingBoxAscent"), 0.0);
+        // The transform does not apply to measuring.
+        let mut scaled = self::canvas(8, 8, "32px Arial");
+        scaled.scale(3.0, 0.5);
+        scaled.translate(100.0, 100.0);
+        assert_eq!(measured(&scaled, "Hello"), hello);
+    }
+
+    /// PixiJS's metrics string rises and sinks: its ascent and descent are
+    /// positive from every baseline but shift with it, as the font box does.
+    #[test]
+    fn font_metrics_string_rises_and_sinks() {
+        let mut canvas = canvas(8, 8, "32px Arial");
+        let alphabetic = measured(&canvas, "|ÉqÅ");
+        let ascent = metric(&alphabetic, "actualBoundingBoxAscent");
+        let descent = metric(&alphabetic, "actualBoundingBoxDescent");
+        assert!(ascent > 24.0 && ascent < 32.0, "ascent {ascent}");
+        assert!(descent > 5.0 && descent < 9.0, "descent {descent}");
+        assert!(metric(&alphabetic, "fontBoundingBoxAscent") >= ascent - 0.01);
+        assert!(metric(&alphabetic, "fontBoundingBoxDescent") >= descent - 0.01);
+        let font_ascent = metric(&alphabetic, "fontBoundingBoxAscent");
+        let font_descent = metric(&alphabetic, "fontBoundingBoxDescent");
+
+        canvas.set_text_baseline("top".to_owned());
+        let top = measured(&canvas, "|ÉqÅ");
+        assert!(metric(&top, "fontBoundingBoxAscent").abs() < 0.01);
+        assert!(near(
+            metric(&top, "fontBoundingBoxDescent"),
+            font_ascent + font_descent,
+            0.01
+        ));
+        assert!(near(
+            metric(&top, "actualBoundingBoxAscent"),
+            ascent - font_ascent,
+            0.01
+        ));
+        assert!(near(
+            metric(&top, "actualBoundingBoxDescent"),
+            descent + font_ascent,
+            0.01
+        ));
+
+        canvas.set_text_baseline("bottom".to_owned());
+        let bottom = measured(&canvas, "|ÉqÅ");
+        assert!(metric(&bottom, "fontBoundingBoxDescent").abs() < 0.01);
+        assert!(near(
+            metric(&bottom, "fontBoundingBoxAscent"),
+            font_ascent + font_descent,
+            0.01
+        ));
+        assert!(near(
+            metric(&bottom, "actualBoundingBoxAscent"),
+            ascent + font_descent,
+            0.01
+        ));
+
+        canvas.set_text_baseline("middle".to_owned());
+        let middle = measured(&canvas, "|ÉqÅ");
+        let half = (font_ascent - font_descent) / 2.0;
+        assert!(near(
+            metric(&middle, "fontBoundingBoxAscent"),
+            font_ascent - half,
+            0.01
+        ));
+        assert!(near(
+            metric(&middle, "fontBoundingBoxDescent"),
+            font_descent + half,
+            0.01
+        ));
+
+        canvas.set_text_baseline("ideographic".to_owned());
+        assert_eq!(measured(&canvas, "|ÉqÅ"), bottom);
+        // A canvas without the hanging metric hangs at four fifths of the ascent.
+        canvas.set_text_baseline("hanging".to_owned());
+        let hanging = measured(&canvas, "|ÉqÅ");
+        assert!(near(
+            metric(&hanging, "actualBoundingBoxAscent"),
+            ascent - font_ascent * 0.8,
+            0.01
+        ));
+    }
+
+    /// Letter spacing follows every glyph, the last one too (a browser's
+    /// `letterSpacing`, which PixiJS corrects for), in measuring.
+    #[test]
+    fn letter_spacing_widens_the_advance() {
+        let mut canvas = canvas(8, 8, "32px Arial");
+        let plain = metric(&measured(&canvas, "Hello"), "width");
+        canvas.set_letter_spacing(4.0);
+        let spaced = measured(&canvas, "Hello");
+        assert!(
+            near(metric(&spaced, "width"), plain + 5.0 * 4.0, 0.5),
+            "{}",
+            spaced["width"]
+        );
+        // The ink starts where it did: the left of the first glyph is untouched.
+        canvas.set_letter_spacing(-2.0);
+        assert!(near(
+            metric(&measured(&canvas, "Hello"), "width"),
+            plain - 10.0,
+            0.5
+        ));
+    }
+
+    /// The alignment moves the ink about `x`: the left and right of the box
+    /// measured from the alignment point.
+    #[test]
+    fn alignment_shifts_the_ink_box() {
+        let mut canvas = canvas(8, 8, "32px Arial");
+        let left = measured(&canvas, "Hello");
+        let (ll, lr) = (
+            metric(&left, "actualBoundingBoxLeft"),
+            metric(&left, "actualBoundingBoxRight"),
+        );
+        let width = metric(&left, "width");
+        canvas.set_text_align("center".to_owned());
+        let center = measured(&canvas, "Hello");
+        assert!(near(
+            metric(&center, "actualBoundingBoxLeft"),
+            width / 2.0 + ll,
+            0.01
+        ));
+        assert!(near(
+            metric(&center, "actualBoundingBoxRight"),
+            lr - width / 2.0,
+            0.01
+        ));
+        canvas.set_text_align("right".to_owned());
+        let right = measured(&canvas, "Hello");
+        assert!(near(
+            metric(&right, "actualBoundingBoxLeft"),
+            width + ll,
+            0.01
+        ));
+        assert!(near(
+            metric(&right, "actualBoundingBoxRight"),
+            lr - width,
+            0.01
+        ));
+        assert_eq!(metric(&right, "width"), width);
+        canvas.set_text_align("end".to_owned());
+        assert_eq!(measured(&canvas, "Hello"), right);
+    }
+
+    /// What a canvas reads as text: a tab or a newline is a space.
+    #[test]
+    fn whitespace_is_read_as_spaces() {
+        let canvas = canvas(8, 8, "32px Arial");
+        assert_eq!(canvas_text("a\tb\nc\rd\u{0c}e"), "a b c d e");
+        assert_eq!(canvas_text("a b"), "a b");
+        assert_eq!(canvas_text(""), "");
+        assert_eq!(canvas_text("\u{00a0}"), "\u{00a0}");
+        assert_eq!(
+            measured(&canvas, "a\nb")["width"],
+            measured(&canvas, "a b")["width"]
+        );
+    }
+
+    // --- Drawing -------------------------------------------------------------------------------
+
+    /// Filled text lands where it measured, in its color, solid inside.
+    #[test]
+    fn filled_text_lands_where_it_measured() {
+        let mut canvas = canvas(200, 100, "32px Arial");
+        canvas.set_fill_color("red".to_owned());
+        canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
+        let rgba = canvas.rgba();
+        assert_eq!(rgba.len(), 200 * 100 * 4);
+        let (left, top, right, bottom) = ink(&rgba, 200, 100).expect("ink");
+        let m = measured(&canvas, "Hello");
+        assert!(
+            near(left, 10.0 - metric(&m, "actualBoundingBoxLeft"), 1.5),
+            "{left}"
+        );
+        assert!(
+            near(right, 10.0 + metric(&m, "actualBoundingBoxRight"), 1.5),
+            "{right}"
+        );
+        assert!(
+            near(top, 60.0 - metric(&m, "actualBoundingBoxAscent"), 1.5),
+            "{top}"
+        );
+        assert!(
+            near(bottom, 60.0 + metric(&m, "actualBoundingBoxDescent"), 1.5),
+            "{bottom}"
+        );
+        // The ink is red: opaque inside, red at any coverage (straight alpha
+        // keeps the hue), nothing elsewhere.
+        let opaque = count(&rgba, |a| a == 255);
+        assert!(opaque > 250, "{opaque} opaque pixels");
+        for px in rgba.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                assert_eq!(&px[..3], &[255, 0, 0], "{px:?}");
+            }
+        }
+        assert_eq!(pixel(&rgba, 200, 5, 50), [0, 0, 0, 0]);
+        assert_eq!(pixel(&rgba, 200, 199, 99), [0, 0, 0, 0]);
+        // The same text, black, over the red: solid black inside, the same ink.
+        canvas.set_fill_color("black".to_owned());
+        canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
+        let rgba = canvas.rgba();
+        assert_eq!(ink(&rgba, 200, 100), Some((left, top, right, bottom)));
+        for px in rgba.as_chunks::<4>().0 {
+            if px[3] == 255 {
+                assert_eq!(&px[..3], &[0, 0, 0], "{px:?}");
+            }
+        }
+    }
+
+    /// A stroke is the outline's: hollow, and a line narrower than the glyph
+    /// is two bars with the glyph's middle clear.
+    #[test]
+    fn stroked_text_is_hollow() {
+        // Arial's `l` at 128px is a stem 10 pixels wide; a 6px stroke sits 3
+        // pixels either side of its edges, leaving its middle 4 clear.
+        let mut canvas = canvas(160, 160, "128px Arial");
+        canvas.set_stroke_color("black".to_owned());
+        canvas.set_line_width(6.0);
+        canvas.stroke_text("l".to_owned(), 40.0, 130.0);
+        let stroked = canvas.rgba();
+        let (left, top, right, bottom) = ink(&stroked, 160, 160).expect("the stroke drew");
+        let stem = ((left + right) / 2.0) as u32;
+        let column: Vec<u8> = (top as u32..bottom as u32)
+            .map(|y| pixel(&stroked, 160, stem, y)[3])
+            .collect();
+        let opaque = column.iter().filter(|&&a| a == 255).count();
+        let clear = column.iter().filter(|&&a| a == 0).count();
+        assert!(
+            opaque >= 2 && clear > 60,
+            "the stem's middle is clear but for the caps: {column:?}"
+        );
+        assert!(column.contains(&0) && column.contains(&255));
+        // Down a row through the stem: two opaque runs with a clear gap between.
+        let row: Vec<u8> = (left as u32 - 4..right as u32 + 4)
+            .map(|x| pixel(&stroked, 160, x, 60)[3])
+            .collect();
+        assert!(row.iter().filter(|&&a| a == 255).count() >= 4, "{row:?}");
+        assert!(row.contains(&0), "hollow: {row:?}");
+        // A filled `l` at the same place is solid across its whole width, inside
+        // the stroke's.
+        let mut canvas = self::canvas(160, 160, "128px Arial");
+        canvas.set_fill_color("black".to_owned());
+        canvas.fill_text("l".to_owned(), 40.0, 130.0);
+        let filled = canvas.rgba();
+        let (fleft, _, fright, _) = ink(&filled, 160, 160).unwrap();
+        assert!(
+            fleft > left && fright < right,
+            "fill {fleft}..{fright}, stroke {left}..{right}"
+        );
+        for x in fleft as u32..fright as u32 {
+            assert!(pixel(&filled, 160, x, 60)[3] >= 128, "solid across, x {x}");
+        }
+        assert_eq!(
+            pixel(&filled, 160, ((fleft + fright) / 2.0) as u32, 60)[3],
+            255
+        );
+    }
+
+    /// `textBaseline` and `textAlign` place the ink; the transform moves and
+    /// scales it (HiDPI: `scale(resolution, resolution)` over CSS pixels).
+    #[test]
+    fn baselines_alignment_and_transforms_place_the_ink() {
+        // Top against alphabetic: the ink drops by the font's ascent.
+        let mut canvas = canvas(200, 100, "32px Arial");
+        canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
+        let alphabetic = ink(&canvas.rgba(), 200, 100).unwrap();
+        let m = measured(&canvas, "Hello");
+        let font_ascent = metric(&m, "fontBoundingBoxAscent");
+        canvas.set_text_baseline("top".to_owned());
+        canvas.clear_rect(0.0, 0.0, 200.0, 100.0);
+        canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
+        let top = ink(&canvas.rgba(), 200, 100).unwrap();
+        let m = measured(&canvas, "Hello");
+        assert!(near(top.1 - alphabetic.1, font_ascent, 1.5));
+        assert!(near(
+            top.1,
+            60.0 - metric(&m, "actualBoundingBoxAscent"),
+            1.5
+        ));
+        // Bottom: the ink's bottom sits on the line.
+        canvas.set_text_baseline("bottom".to_owned());
+        canvas.clear_rect(0.0, 0.0, 200.0, 100.0);
+        canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
+        let bottom = ink(&canvas.rgba(), 200, 100).unwrap();
+        let m = measured(&canvas, "Hello");
+        assert!(near(
+            bottom.3,
+            60.0 + metric(&m, "actualBoundingBoxDescent"),
+            1.5
+        ));
+        assert!(near(
+            bottom.1,
+            60.0 - metric(&m, "actualBoundingBoxAscent"),
+            1.5
+        ));
+
+        // Right-aligned to x = 150: the ink's left edge is where the left-aligned
+        // ink starts, moved right by 150 and left by the advance.
+        let mut canvas = self::canvas(200, 100, "32px Arial");
+        canvas.set_text_align("right".to_owned());
+        canvas.fill_text("Hello".to_owned(), 150.0, 60.0);
+        let right = ink(&canvas.rgba(), 200, 100).unwrap();
+        let m = measured(&canvas, "Hello");
+        assert!(near(
+            right.2,
+            150.0 + metric(&m, "actualBoundingBoxRight"),
+            1.5
+        ));
+        assert!(
+            near(right.0, 150.0 - metric(&m, "actualBoundingBoxLeft"), 1.5),
+            "{}",
+            right.0
+        );
+        assert!(near(
+            right.0 - alphabetic.0,
+            140.0 - metric(&m, "width"),
+            2.0
+        ));
+
+        // Resolution 2: the text drawn in CSS pixels is twice the size in pixels,
+        // and crisp (solid inside, few edge pixels).
+        let mut canvas = self::canvas(400, 200, "32px Arial");
+        canvas.scale(2.0, 2.0);
+        canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
+        let hidpi = ink(&canvas.rgba(), 400, 200).unwrap();
+        for (a, b) in [
+            (hidpi.0, alphabetic.0 * 2.0),
+            (hidpi.1, alphabetic.1 * 2.0),
+            (hidpi.2, alphabetic.2 * 2.0),
+            (hidpi.3, alphabetic.3 * 2.0),
+        ] {
+            assert!(near(a, b, 3.0), "{a} vs {b}");
+        }
+        let rgba = canvas.rgba();
+        let opaque = count(&rgba, |a| a == 255) as f32;
+        let edge = count(&rgba, |a| a > 0 && a < 255) as f32;
+        assert!(opaque / edge > 1.5, "opaque {opaque}, edge {edge}");
+
+        // A letter-spaced drawing is wider by the spacing.
+        let mut plain = self::canvas(120, 60, "32px Arial");
+        plain.fill_text("ll".to_owned(), 10.0, 50.0);
+        let plain = ink(&plain.rgba(), 120, 60).unwrap();
+        let mut spaced = self::canvas(120, 60, "32px Arial");
+        spaced.set_letter_spacing(10.0);
+        spaced.fill_text("ll".to_owned(), 10.0, 50.0);
+        let spaced = ink(&spaced.rgba(), 120, 60).unwrap();
+        assert!(near(spaced.2 - spaced.0, plain.2 - plain.0 + 10.0, 1.5));
+
+        // CJK and emoji draw: the CJK ink is four em wide, the emoji colored.
+        let mut cjk = self::canvas(200, 80, "32px Arial");
+        cjk.fill_text("你好世界".to_owned(), 10.0, 60.0);
+        let cjk_ink = ink(&cjk.rgba(), 200, 80).expect("CJK ink");
+        assert!(near(cjk_ink.2 - cjk_ink.0, 128.0, 6.0), "{cjk_ink:?}");
+        assert!(cjk_ink.3 - cjk_ink.1 > 24.0);
+        let mut emoji = self::canvas(120, 120, "80px Arial");
+        emoji.fill_text("😀".to_owned(), 10.0, 90.0);
+        let rgba = emoji.rgba();
+        assert!(ink(&rgba, 120, 120).is_some(), "an emoji drew");
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| { px[3] == 255 && (px[0] != px[1] || px[1] != px[2]) }),
+            "the emoji is colored"
+        );
+    }
+
+    /// Gradients paint in user space, under the transform.
+    #[test]
+    fn gradients_paint_in_user_space() {
+        let mut canvas = NativeCanvas2D::new(100, 10);
+        canvas
+            .set_fill_gradient(
+                json!({
+                    "kind": "linear", "x0": 0, "y0": 0, "x1": 100, "y1": 0,
+                    "stops": [{ "offset": 0, "color": "#ff0000" }, { "offset": 1, "color": "#0000ff" }],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        canvas.fill_rect(0.0, 0.0, 100.0, 10.0);
+        let rgba = canvas.rgba();
+        let start = pixel(&rgba, 100, 0, 5);
+        assert!(
+            start[0] >= 250 && start[1] == 0 && start[2] <= 5 && start[3] == 255,
+            "red at the start: {start:?}"
+        );
+        let far = pixel(&rgba, 100, 99, 5);
+        assert!(far[2] >= 250 && far[0] <= 5, "{far:?}");
+        let mid = pixel(&rgba, 100, 50, 5);
+        assert!(
+            near(f32::from(mid[0]), 128.0, 10.0)
+                && near(f32::from(mid[2]), 128.0, 10.0)
+                && mid[1] == 0,
+            "{mid:?}"
+        );
+        assert_eq!(pixel(&rgba, 100, 0, 0)[3], 255);
+
+        // Under scale(2, 2), a gradient to x = 50 in user units ends at pixel 100.
+        let mut canvas = NativeCanvas2D::new(200, 20);
+        canvas.scale(2.0, 2.0);
+        canvas
+            .set_fill_gradient(
+                json!({
+                    "kind": "linear", "x0": 0, "y0": 0, "x1": 50, "y1": 0,
+                    "stops": [{ "offset": 0, "color": "#00ff00" }, { "offset": 1, "color": "#0000ff" }],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        canvas.fill_rect(0.0, 0.0, 100.0, 10.0);
+        let rgba = canvas.rgba();
+        let start = pixel(&rgba, 200, 0, 10);
+        assert!(
+            start[1] >= 250 && start[0] == 0 && start[2] <= 5,
+            "{start:?}"
+        );
+        let far = pixel(&rgba, 200, 99, 19);
+        assert!(
+            far[2] >= 250 && far[0] == 0 && far[1] <= 5,
+            "the gradient ends at device x = 100: {far:?}"
+        );
+        assert_eq!(
+            pixel(&rgba, 200, 150, 19),
+            [0, 0, 255, 255],
+            "and clamps past it"
+        );
+        let mid = pixel(&rgba, 200, 50, 10);
+        assert!(
+            near(f32::from(mid[1]), 128.0, 12.0) && near(f32::from(mid[2]), 128.0, 12.0),
+            "{mid:?}"
+        );
+
+        // A radial gradient: the center is the first stop, the rim the last, and
+        // past the rim the last still.
+        let mut canvas = NativeCanvas2D::new(40, 40);
+        canvas
+            .set_fill_gradient(
+                json!({
+                    "kind": "radial", "x0": 20, "y0": 20, "r0": 0, "x1": 20, "y1": 20, "r1": 10,
+                    "stops": [{ "offset": 0, "color": "#ffffff" }, { "offset": 1, "color": "#000000" }],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        canvas.fill_rect(0.0, 0.0, 40.0, 40.0);
+        let rgba = canvas.rgba();
+        let center = pixel(&rgba, 40, 20, 20);
+        assert!(
+            center[..3].iter().all(|&c| c >= 230) && center[3] == 255,
+            "white at the center: {center:?}"
+        );
+        assert_eq!(pixel(&rgba, 40, 0, 0), [0, 0, 0, 255]);
+        let half = pixel(&rgba, 40, 25, 20);
+        assert!(
+            (100..=130).contains(&half[0]) && half[0] == half[1] && half[1] == half[2],
+            "{half:?}"
+        );
+
+        // Through text, with a transparent stop in the middle of it.
+        let mut canvas = self::canvas(120, 60, "32px Arial");
+        canvas
+            .set_fill_gradient(
+                json!({
+                    "kind": "linear", "x0": 0, "y0": 0, "x1": 120, "y1": 0,
+                    "stops": [{ "offset": 0, "color": "#ff0000" }, { "offset": 1, "color": "#0000ff" }],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        canvas.fill_text("Hello".to_owned(), 10.0, 50.0);
+        let rgba = canvas.rgba();
+        let ink_box = ink(&rgba, 120, 60).unwrap();
+        let first = (ink_box.0 + 2.0) as u32;
+        let last = ink_box.2 - 3.0;
+        let (mut seen_red, mut seen_blue) = (false, false);
+        for x in first..last as u32 {
+            for y in ink_box.1 as u32..ink_box.3 as u32 {
+                let px = pixel(&rgba, 120, x, y);
+                if px[3] != 255 {
+                    continue;
+                }
+                if px[0] > 200 && px[2] < 60 {
+                    seen_red = true;
+                }
+                if px[2] > 150 && px[0] < 100 {
+                    seen_blue = true;
+                }
+            }
+        }
+        assert!(seen_red && seen_blue, "the text runs red to blue");
+        // A degenerate gradient paints nothing, as a canvas's does, whatever its
+        // stops.
+        for degenerate in [
+            json!({ "kind": "linear", "x0": 5, "y0": 5, "x1": 5, "y1": 5, "stops": [{ "offset": 0, "color": "red" }] }),
+            json!({ "kind": "linear", "x0": 5, "y0": 5, "x1": 5, "y1": 5,
+                    "stops": [{ "offset": 0, "color": "red" }, { "offset": 1, "color": "blue" }] }),
+            json!({ "kind": "radial", "x0": 5, "y0": 5, "r0": 3, "x1": 5, "y1": 5, "r1": 3,
+                    "stops": [{ "offset": 0, "color": "red" }] }),
+        ] {
+            let mut canvas = self::canvas(40, 40, "32px Arial");
+            canvas.set_fill_gradient(degenerate.to_string()).unwrap();
+            canvas.fill_rect(0.0, 0.0, 40.0, 40.0);
+            assert!(
+                canvas.rgba().as_chunks::<4>().0.iter().all(|px| px[3] == 0),
+                "{degenerate}"
+            );
+        }
+    }
+
+    /// A shadow is the drawing's silhouette: offset in device pixels (not
+    /// transformed), blurred by `shadowBlur`, cast even by a transparent
+    /// fill, and drawn under the drawing.
+    #[test]
+    fn shadows_are_cast_in_device_pixels() {
+        // A rectangle's shadow, unblurred: solid, offset, and the fill over it.
+        let mut canvas = NativeCanvas2D::new(60, 60);
+        canvas.set_fill_color("rgba(255, 0, 0, 0.5)".to_owned());
+        canvas.set_shadow("rgba(0, 0, 255, 1)".to_owned(), 0.0, 10.0, 10.0);
+        canvas.fill_rect(10.0, 10.0, 20.0, 20.0);
+        let rgba = canvas.rgba();
+        assert_eq!(
+            pixel(&rgba, 60, 12, 12),
+            [255, 0, 0, 128],
+            "the half-red fill"
+        );
+        assert_eq!(
+            pixel(&rgba, 60, 35, 35),
+            [0, 0, 255, 255],
+            "the shadow alone"
+        );
+        assert_eq!(
+            pixel(&rgba, 60, 22, 22),
+            [128, 0, 127, 255],
+            "the fill over the shadow"
+        );
+        assert_eq!(pixel(&rgba, 60, 5, 5), [0, 0, 0, 0]);
+        // Offsets are device pixels: the transform does not scale them.
+        let mut canvas = NativeCanvas2D::new(60, 60);
+        canvas.scale(2.0, 2.0);
+        canvas.set_fill_color("red".to_owned());
+        canvas.set_shadow("black".to_owned(), 0.0, 10.0, 0.0);
+        canvas.fill_rect(5.0, 5.0, 10.0, 10.0);
+        let rgba = canvas.rgba();
+        assert_eq!(
+            pixel(&rgba, 60, 12, 12),
+            [255, 0, 0, 255],
+            "the fill, 10..30"
+        );
+        assert_eq!(
+            pixel(&rgba, 60, 35, 12),
+            [0, 0, 0, 255],
+            "the shadow, 20..40"
+        );
+        assert_eq!(pixel(&rgba, 60, 8, 12), [0, 0, 0, 0]);
+        assert_eq!(pixel(&rgba, 60, 42, 12), [0, 0, 0, 0]);
+        // The shadow is cast by a transparent fill too (the silhouette's), and
+        // by a stroke.
+        let mut canvas = NativeCanvas2D::new(60, 60);
+        canvas.set_fill_color("rgba(0, 0, 0, 0)".to_owned());
+        canvas.set_shadow("black".to_owned(), 0.0, 5.0, 5.0);
+        canvas.fill_rect(10.0, 10.0, 20.0, 20.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 60, 12, 12), [0, 0, 0, 0]);
+        assert_eq!(pixel(&rgba, 60, 16, 16), [0, 0, 0, 255]);
+        let mut canvas = self::canvas(80, 80, "64px Arial");
+        canvas.set_stroke_color("rgba(0, 0, 0, 0)".to_owned());
+        canvas.set_line_width(4.0);
+        canvas.set_shadow("black".to_owned(), 0.0, 0.0, 30.0);
+        canvas.stroke_text("l".to_owned(), 20.0, 40.0);
+        assert!(ink(&canvas.rgba(), 80, 80).is_some());
+
+        // Blurred (sigma 3: boxes of 5, 7 and 7, reaching 8 pixels): the shadow
+        // spreads and softens, fading out within its reach.
+        let mut canvas = NativeCanvas2D::new(60, 60);
+        canvas.set_shadow("black".to_owned(), 6.0, 10.0, 10.0);
+        canvas.fill_rect(10.0, 10.0, 20.0, 20.0);
+        let rgba = canvas.rgba();
+        // The half-lit region is the rectangle under its shadow: 10..30 from the
+        // fill, on to 40 from the shadow, a pixel or so past the edge.
+        let solid = ink(&rgba, 60, 60).unwrap();
+        assert_eq!((solid.0, solid.1), (10.0, 10.0), "{solid:?}");
+        assert!(
+            (40.0..49.0).contains(&solid.2) && (40.0..49.0).contains(&solid.3),
+            "{solid:?}"
+        );
+        assert_eq!(pixel(&rgba, 60, 30, 30), [0, 0, 0, 255]);
+        assert!(
+            pixel(&rgba, 60, 26, 30)[3] >= 240,
+            "near the edge of the solid"
+        );
+        assert_eq!(
+            pixel(&rgba, 60, 2, 30),
+            [0, 0, 0, 0],
+            "nothing beyond the blur's reach"
+        );
+        assert_eq!(pixel(&rgba, 60, 11, 30), [0, 0, 0, 0]);
+        let soft = count(&rgba, |a| a > 0 && a < 255);
+        assert!(soft > 40, "{soft} soft pixels");
+        let just_out = pixel(&rgba, 60, 19, 30)[3];
+        assert!(
+            just_out > 0 && just_out < 255,
+            "the shadow fades out: {just_out}"
+        );
+        let far_out = pixel(&rgba, 60, 14, 30)[3];
+        assert!(
+            far_out > 0 && far_out < just_out,
+            "{far_out} then {just_out}"
+        );
+    }
+
+    /// PixiJS's drop shadow: the text is lifted off the canvas by the
+    /// shadow's distance and only the shadow, brought back by its offset,
+    /// shows, where the text was meant to be.
+    #[test]
+    fn a_text_lifted_off_the_canvas_casts_its_shadow_back_on_it() {
+        // CanvasTextGenerator, resolution 2 on a 100 × 100 CSS canvas: the text is
+        // drawn 200 CSS pixels up (`dsOffsetText`) and the shadow offset 400
+        // device pixels down (`dsOffsetShadow`), so the shadow of the text meant
+        // for CSS y = 50 is what lands at device y = 100.
+        let mut canvas = canvas(200, 200, "32px Arial");
+        canvas.scale(2.0, 2.0);
+        canvas.set_fill_color("red".to_owned());
+        canvas.set_shadow("rgba(0, 0, 0, 1)".to_owned(), 0.0, 0.0, 400.0);
+        canvas.fill_text("Hello".to_owned(), 10.0, -150.0);
+        let rgba = canvas.rgba();
+        let (left, top, _, bottom) = ink(&rgba, 200, 200).expect("the shadow shows");
+        let m = measured(&canvas, "Hello");
+        assert!(
+            near(
+                top,
+                100.0 - 2.0 * metric(&m, "actualBoundingBoxAscent"),
+                3.0
+            ),
+            "{top}"
+        );
+        assert!(
+            near(
+                bottom,
+                100.0 + 2.0 * metric(&m, "actualBoundingBoxDescent"),
+                3.0
+            ),
+            "{bottom}"
+        );
+        assert!(
+            near(left, 20.0 - 2.0 * metric(&m, "actualBoundingBoxLeft"), 3.0),
+            "{left}"
+        );
+        // Nothing of the lifted text itself, and nothing above the shadow.
+        for y in 0..(top as u32 - 2) {
+            for x in 0..200 {
+                assert_eq!(pixel(&rgba, 200, x, y), [0, 0, 0, 0], "({x}, {y})");
+            }
+        }
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0 || px[..3] == [0, 0, 0])
+        );
+        // With a distance (the shadow 3 CSS pixels lower) and a blur, in the
+        // shadow's color, under the text drawn where it belongs.
+        let mut canvas = self::canvas(200, 120, "32px Arial");
+        canvas.scale(2.0, 2.0);
+        canvas.set_fill_color("#ffff00".to_owned());
+        canvas.set_shadow("rgba(255, 0, 0, 1)".to_owned(), 4.0, 2.0, 6.0);
+        canvas.fill_text("Hello".to_owned(), 10.0, 50.0);
+        let rgba = canvas.rgba();
+        let (_, top, right, bottom) = ink(&rgba, 200, 120).expect("ink");
+        assert!(
+            near(
+                bottom,
+                100.0 + 2.0 * metric(&m, "actualBoundingBoxDescent") + 6.0,
+                5.0
+            ),
+            "{bottom}"
+        );
+        assert!(near(
+            right,
+            20.0 + 2.0 * metric(&m, "actualBoundingBoxRight") + 4.0,
+            5.0
+        ));
+        assert!(top > 100.0 - 2.0 * metric(&m, "actualBoundingBoxAscent") - 6.0);
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[..3] == [255, 255, 0] && px[3] == 255)
+        );
+        // The blurred shadow of the thin strokes never reaches full opacity, but
+        // shows red where the text does not cover it.
+        assert!(
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] >= 128 && px[0] > 200 && px[1] < 60 && px[2] < 60),
+            "a red shadow"
+        );
+    }
+
+    /// The shadow's blur is three box passes each way, approximating a
+    /// Gaussian of half the blur; a shape far off the canvas casts none.
+    #[test]
+    fn the_blur_is_box_passes() {
+        assert_eq!(box_widths(0.0), [1, 1, 1]);
+        assert_eq!(box_widths(f64::INFINITY as f32), [1, 1, 1]);
+        // The three boxes whose variances sum to the Gaussian's.
+        assert_eq!(box_widths(1.0), [1, 1, 3]);
+        assert_eq!(box_widths(2.0), [3, 3, 5]);
+        assert_eq!(box_widths(4.0), [7, 7, 9]);
+        assert_eq!(blur_extent(0.0), 0.0);
+        assert_eq!(blur_extent(4.0), 10.0);
+        // A single lit pixel spreads into a symmetric bump that keeps most of its
+        // mass (each pass rounds down a little), peaking at its center.
+        let mut plane = vec![0u8; 9 * 9];
+        plane[4 * 9 + 4] = 255;
+        blur_alpha(&mut plane, 9, 9, 2.0);
+        let mass: u32 = plane.iter().map(|&v| u32::from(v)).sum();
+        assert!((150..=255).contains(&mass), "mass {mass}");
+        let center = plane[4 * 9 + 4];
+        assert!(plane.iter().all(|&v| v <= center), "peaks at the center");
+        assert_eq!(plane[4 * 9 + 3], plane[4 * 9 + 5], "symmetric");
+        assert_eq!(plane[3 * 9 + 4], plane[5 * 9 + 4], "symmetric");
+        assert!(
+            center > plane[4 * 9 + 3] && plane[4 * 9 + 3] > 0,
+            "{center}, {}",
+            plane[4 * 9 + 3]
+        );
+        assert!(plane[4 * 9 + 2] < plane[4 * 9 + 3], "fades out");
+        // A uniform plane stays uniform inside.
+        let mut plane = vec![200u8; 20 * 20];
+        blur_alpha(&mut plane, 20, 20, 3.0);
+        assert_eq!(plane[10 * 20 + 10], 200);
+        assert!(plane[0] < 200, "the edge fades out: {}", plane[0]);
+        // A drawing entirely off the canvas casts nothing, without a huge plane;
+        // one lifted off it, cast back, has a plane of its bounds and the blur's
+        // reach.
+        let lifted = Rect::from_xywh(0.0, -5000.0, 50.0, 50.0).unwrap();
+        assert!(
+            shadow_region(
+                lifted,
+                Transform::identity(),
+                (0.0, 0.0),
+                12.0,
+                (100.0, 100.0)
+            )
+            .is_none()
+        );
+        assert_eq!(
+            shadow_region(
+                lifted,
+                Transform::identity(),
+                (0.0, 5000.0),
+                12.0,
+                (100.0, 100.0)
+            ),
+            Some((-12, -12, 74, 74))
+        );
+    }
+
+    /// `fillRect` and `clearRect` under the transform; `rgba()` is straight.
+    #[test]
+    fn rects_and_the_transform() {
+        let mut canvas = NativeCanvas2D::new(30, 10);
+        canvas.set_fill_color("rgba(255, 0, 0, 0.5)".to_owned());
+        canvas.translate(10.0, 0.0);
+        canvas.scale(2.0, 2.0);
+        canvas.fill_rect(0.0, 0.0, 5.0, 5.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 30, 15, 5), [255, 0, 0, 128], "straight alpha");
+        assert_eq!(pixel(&rgba, 30, 9, 5), [0, 0, 0, 0]);
+        assert_eq!(pixel(&rgba, 30, 21, 5), [0, 0, 0, 0]);
+        // Drawn again, the two half-reds stack to three quarters, still red.
+        canvas.fill_rect(0.0, 0.0, 5.0, 5.0);
+        assert_eq!(pixel(&canvas.rgba(), 30, 15, 5), [255, 0, 0, 192]);
+        canvas.fill_rect(5.0, 0.0, 5.0, 5.0);
+        assert_eq!(pixel(&canvas.rgba(), 30, 25, 5), [255, 0, 0, 128]);
+        canvas.clear_rect(0.0, 0.0, 5.0, 5.0);
+        assert_eq!(pixel(&canvas.rgba(), 30, 15, 5), [0, 0, 0, 0]);
+        assert_eq!(pixel(&canvas.rgba(), 30, 25, 5), [255, 0, 0, 128], "kept");
+        canvas.clear_rect(0.0, 0.0, -5.0, 5.0);
+        assert_eq!(
+            pixel(&canvas.rgba(), 30, 5, 5),
+            [0, 0, 0, 0],
+            "nothing cleared or drawn"
+        );
+        // setTransform replaces; a non-finite one is ignored.
+        let mut canvas = NativeCanvas2D::new(20, 20);
+        canvas.set_transform(0.0, 1.0, 1.0, 0.0, 0.0, 0.0);
+        canvas.set_transform(f64::NAN, 1.0, 1.0, 1.0, 0.0, 0.0);
+        canvas.fill_rect(2.0, 3.0, 4.0, 4.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 20, 4, 4), [0, 0, 0, 255], "swapped x and y");
+        assert_eq!(pixel(&rgba, 20, 4, 1), [0, 0, 0, 0]);
+        canvas.reset_transform();
+        canvas.clear_rect(0.0, 0.0, 20.0, 20.0);
+        canvas.fill_rect(2.0, 3.0, 4.0, 4.0);
+        assert_eq!(pixel(&canvas.rgba(), 20, 3, 5), [0, 0, 0, 255]);
+        assert_eq!(pixel(&canvas.rgba(), 20, 1, 5), [0, 0, 0, 0]);
+        canvas.scale(f64::NAN, 1.0);
+        canvas.translate(1.0, f64::INFINITY);
+        canvas.fill_rect(0.0, 0.0, 1.0, 1.0);
+        assert_eq!(pixel(&canvas.rgba(), 20, 0, 0), [0, 0, 0, 255]);
+    }
+
+    /// The state stack, and what resizing resets.
+    #[test]
+    fn the_state_stack_and_resizing() {
+        let mut canvas = canvas(30, 10, "32px Arial");
+        canvas.set_fill_color("red".to_owned());
+        canvas.save();
+        canvas.set_fill_color("blue".to_owned());
+        canvas.translate(10.0, 0.0);
+        canvas.save();
+        canvas.set_font("12px Menlo".to_owned());
+        canvas.set_text_align("center".to_owned());
+        canvas.set_letter_spacing(3.0);
+        canvas.set_shadow("black".to_owned(), 2.0, 1.0, 1.0);
+        canvas.fill_rect(0.0, 0.0, 5.0, 5.0);
+        assert_eq!(pixel(&canvas.rgba(), 30, 12, 2), [0, 0, 255, 255]);
+        // Back to the blue, translated state: the font, alignment, spacing and
+        // shadow of before, the fill and transform of the save.
+        canvas.restore();
+        assert_eq!(canvas.font(), "400 32px \"Arial\"");
+        assert_eq!(canvas.text_align(), "start");
+        assert_eq!(canvas.letter_spacing(), 0.0);
+        assert_eq!(canvas.state.shadow_color, [0, 0, 0, 0]);
+        canvas.fill_rect(0.0, 0.0, 5.0, 5.0);
+        assert_eq!(
+            pixel(&canvas.rgba(), 30, 12, 2),
+            [0, 0, 255, 255],
+            "still blue, translated"
+        );
+        // Back to the red, untranslated one.
+        canvas.restore();
+        canvas.restore();
+        assert!(canvas.stack.is_empty());
+        canvas.fill_rect(0.0, 0.0, 5.0, 5.0);
+        assert_eq!(pixel(&canvas.rgba(), 30, 2, 2), [255, 0, 0, 255]);
+        assert_eq!(pixel(&canvas.rgba(), 30, 12, 2), [0, 0, 255, 255]);
+        canvas.set_fill_color("lime".to_owned());
+        canvas.scale(2.0, 2.0);
+        canvas.save();
+        canvas.resize(4, 6);
+        assert_eq!((canvas.width(), canvas.height()), (4, 6));
+        assert_eq!(canvas.state, CanvasState::default());
+        canvas.restore();
+        assert_eq!(
+            canvas.state,
+            CanvasState::default(),
+            "the stack was cleared too"
+        );
+        canvas.fill_rect(1.0, 1.0, 2.0, 2.0);
+        let rgba = canvas.rgba();
+        assert_eq!(rgba.len(), 4 * 6 * 4);
+        assert_eq!(pixel(&rgba, 4, 2, 2), [0, 0, 0, 255]);
+        assert_eq!(pixel(&rgba, 4, 3, 3), [0, 0, 0, 0]);
+    }
+
+    /// A 0 × 0 canvas draws nothing and breaks nothing.
+    #[test]
+    fn an_empty_canvas_is_safe() {
+        let mut canvas = NativeCanvas2D::new(0, 0);
+        assert!(canvas.rgba().is_empty());
+        assert!(canvas.pixels().is_err());
+        canvas.set_font("32px Arial".to_owned());
+        canvas.set_shadow("black".to_owned(), 4.0, 2.0, 2.0);
+        canvas.fill_text("Hello".to_owned(), 0.0, 20.0);
+        canvas.stroke_text("Hello".to_owned(), 0.0, 20.0);
+        canvas.fill_rect(0.0, 0.0, 10.0, 10.0);
+        canvas.clear_rect(0.0, 0.0, 10.0, 10.0);
+        assert!(canvas.rgba().is_empty());
+        assert!(
+            metric(&measured(&canvas, "Hello"), "width") > 60.0,
+            "it still measures"
+        );
+        canvas.resize(0, 5);
+        assert!(canvas.rgba().is_empty());
+        canvas.resize(5, 0);
+        assert!(canvas.rgba().is_empty());
+        canvas.resize(2, 2);
+        canvas.fill_rect(0.0, 0.0, 2.0, 2.0);
+        assert_eq!(canvas.rgba().len(), 16);
+        assert_eq!(canvas.rgba()[3], 255);
+    }
+
+    /// A font registered from bytes is found by family; garbage is refused.
+    #[test]
+    fn a_font_is_registered_from_its_bytes() {
+        assert!(NativeCanvas2D::register_font(vec![0, 1, 2, 3]).is_err());
+        assert!(NativeCanvas2D::register_font(Vec::new()).is_err());
+        let arial = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf").expect("Arial");
+        let loaded = NativeCanvas2D::register_font(arial).expect("Arial loads");
+        assert_eq!(loaded, 1);
+        let canvas = canvas(8, 8, "16px Arial");
+        assert!(metric(&measured(&canvas, "Hello"), "width") > 30.0);
+    }
+}
