@@ -61,13 +61,57 @@ use crate::NativeImageBitmap;
 /// nothing a panicking draw could corrupt.
 static FONT_SYSTEM: LazyLock<Mutex<FontSystem>> = LazyLock::new(|| {
     let mut font_system = FontSystem::new();
-    // The generic families, as the browser on the platform names them
-    // (cosmic-text's own are Linux's, and none of them is on a Mac).
+    // Pick the first installed system family for each CSS generic family:
+    // fontdb without fontconfig defaults to Windows names (Arial / Times New
+    // Roman / Courier New), which are absent on macOS and headless Linux.
     let db = font_system.db_mut();
-    if cfg!(target_os = "macos") {
-        db.set_sans_serif_family("Helvetica");
-        db.set_serif_family("Times");
-        db.set_monospace_family("Menlo");
+    let pick = |db: &cosmic_text::fontdb::Database, names: &[&str]| -> Option<String> {
+        names.iter().find_map(|candidate| {
+            db.faces().find_map(|face| {
+                face.families
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(candidate))
+                    .map(|(name, _)| name.clone())
+            })
+        })
+    };
+    if let Some(name) = pick(
+        db,
+        &[
+            "Helvetica",
+            "Arial",
+            "Segoe UI",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Noto Sans",
+        ],
+    ) {
+        db.set_sans_serif_family(name);
+    }
+    if let Some(name) = pick(
+        db,
+        &[
+            "Times",
+            "Times New Roman",
+            "DejaVu Serif",
+            "Liberation Serif",
+            "Noto Serif",
+        ],
+    ) {
+        db.set_serif_family(name);
+    }
+    if let Some(name) = pick(
+        db,
+        &[
+            "Menlo",
+            "Consolas",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "Ubuntu Mono",
+        ],
+    ) {
+        db.set_monospace_family(name);
     }
     Mutex::new(font_system)
 });
