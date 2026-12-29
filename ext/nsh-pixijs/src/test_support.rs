@@ -5,7 +5,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -23,12 +23,20 @@ use wgpu::{
 use crate::surface::PixiGpuRenderer;
 
 /// A real device, as NSH opens one for a surface's GPU views: a device
-/// of the machine's adapter (Metal on macOS).
+/// of the machine's adapter (Metal on macOS, Mesa lavapipe on headless Linux).
+///
+/// Tests share one `OnceLock` device (and a second one for device-reopen tests)
+/// so Mesa lavapipe does not create and tear down dozens of concurrent Vulkan
+/// instances across test threads.
+#[derive(Clone)]
 pub(crate) struct Gpu {
     pub(crate) adapter: wgpu::Adapter,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
 }
+
+static SHARED: OnceLock<Gpu> = OnceLock::new();
+static REOPENED: OnceLock<Gpu> = OnceLock::new();
 
 impl Gpu {
     pub(crate) fn with_device(
@@ -42,7 +50,7 @@ impl Gpu {
         }
     }
 
-    pub(crate) fn new() -> Self {
+    fn open() -> Self {
         pollster::block_on(async {
             let instance =
                 wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -66,15 +74,23 @@ impl Gpu {
         })
     }
 
+    pub(crate) fn new() -> Self {
+        SHARED.get_or_init(Self::open).clone()
+    }
+
     /// Another device of the same adapter, as NSH opening one again.
     pub(crate) fn reopened(&self) -> Self {
-        let device = self
-            .adapter
-            .request_device(&wgpu::DeviceDescriptor::default());
-        Self::with_device(
-            self.adapter.clone(),
-            pollster::block_on(device).expect("a second device"),
-        )
+        REOPENED
+            .get_or_init(|| {
+                let device = self
+                    .adapter
+                    .request_device(&wgpu::DeviceDescriptor::default());
+                Self::with_device(
+                    self.adapter.clone(),
+                    pollster::block_on(device).expect("a second device"),
+                )
+            })
+            .clone()
     }
 }
 
