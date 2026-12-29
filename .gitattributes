@@ -1,0 +1,34 @@
+# What `nsh add github:Teages/nsh-pixijs` installs is the git archive of a tag
+# (`git archive` honours `export-ignore`): the nshm is the repository root and
+# ships only `Cargo.toml`, `nsh.json`, `LICENSE`, `ext/`, `src/` and `nsh-api/`.
+# Everything else here is development-only.
+/.agents export-ignore
+/.agents/** export-ignore
+/.github export-ignore
+/.github/** export-ignore
+/.vscode export-ignore
+/.vscode/** export-ignore
+/.cache export-ignore
+/.cache/** export-ignore
+/.nsh export-ignore
+/.nsh/** export-ignore
+/playground export-ignore
+/playground/** export-ignore
+/scripts export-ignore
+/scripts/** export-ignore
+/target export-ignore
+/target/** export-ignore
+
+/.editorconfig export-ignore
+/.gitignore export-ignore
+/.gitattributes export-ignore
+/AGENTS.md export-ignore
+/README.md export-ignore
+
+/package.json export-ignore
+/eslint.config.js export-ignore
+/pnpm-lock.yaml export-ignore
+/renovate.json export-ignore
+/skills-lock.json export-ignore
+/tsconfig.json export-ignore
+/Cargo.lock export-ignore

@@ -26,13 +26,16 @@ exclude = [
   "/.vscode",
   "/.editorconfig",
   "/.gitignore",
+  "/.gitattributes",
   "/.cache",
   "/.nsh",
   "/scripts",
   "/eslint.config.js",
   "/tsconfig.json",
   "/package.json",
-  "/pnpm-lock.yaml"
+  "/pnpm-lock.yaml",
+  "/AGENTS.md",
+  "/renovate.json"
 ]
 
 # The Rust lives in `ext/`, as an app's own does (`nsh init --template mixed`).

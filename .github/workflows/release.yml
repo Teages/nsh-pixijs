@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: Prerelease identifier to cut (alpha, beta, rc) instead of a stable version
+        type: string
+        required: false
+      version:
+        description: Explicit version to release (1.0.0); skips automatic bumping
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  # Opens (or updates) the Draft `release/v<next>` PR that bumps `nsh.json`,
+  # `Cargo.toml` and `package.json` together and refreshes `nsh-api/`.
+  # Nothing is tagged or published until a maintainer merges that PR.
+  release-pr:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
+        with:
+          version: '0.11'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26.15.1
+      - run: node .github/release/update-pr.ts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANUAL_DISPATCH: ${{ github.event_name == 'workflow_dispatch' }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          EXPLICIT_VERSION: ${{ inputs.version }}
+
+  # A merged `release/v<version>` PR tags `v<version>` and publishes the GitHub Release.
+  tag-and-release:
+    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 26.15.1
+      - run: node .github/release/tag-release.ts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          MERGE_COMMIT_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+
+  # Publishes the tagged crate to crates.io via OIDC Trusted Publishing
+  # (idempotent: skips cleanly if this version is already live on crates.io).
+  publish-crate:
+    needs: tag-and-release
+    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/v')
+    runs-on: ubuntu-latest
+    environment: cratesio
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+      - name: Check whether this version is already published on crates.io
+        id: check
+        env:
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          version="${PR_HEAD_REF#release/v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          status=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'User-Agent: nsh-pixijs-release-ci (https://github.com/Teages/nsh-pixijs)' \
+            "https://crates.io/api/v1/crates/nsh-pixijs/$version")
+          if [ "$status" = "200" ]; then
+            echo "nsh-pixijs $version is already published on crates.io; skipping."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.check.outputs.published != 'true'
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+        if: steps.check.outputs.published != 'true'
+      - name: Publish to crates.io
+        if: steps.check.outputs.published != 'true'
+        run: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

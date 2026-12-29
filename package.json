@@ -6,11 +6,20 @@
   "description": "PixiJS integration for Native Shell (NSH)",
   "author": "Teages",
   "license": "MIT",
+  "homepage": "https://github.com/Teages/nsh-pixijs#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Teages/nsh-pixijs.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Teages/nsh-pixijs/issues"
+  },
   "scripts": {
     "prepare": "nsh check playground",
-    "lint": "eslint",
+    "lint": "eslint && node --test .github/release/*.test.ts",
     "fmt": "eslint --fix",
     "check": "nsh check playground",
+    "build": "cd playground && nsh build",
     "test": "nsh test playground",
     "test:visual": "node scripts/pixi-visual/run.mjs"
   },
