@@ -480,8 +480,8 @@ test('Text in Latin and CJK with a stroke and a FillGradient, word-wrapped, and 
   })()
   expect(lines).toBe(2)
   const textWidth = Math.ceil(gradient.width)
-  const leftBox: Box = { ...gradientBox, x1: gradientBox.x0 + Math.min(30, textWidth / 3) }
-  const rightBox: Box = { ...gradientBox, x0: gradientBox.x0 + Math.max(textWidth - 30, textWidth * 2 / 3) }
+  const leftBox: Box = { ...gradientBox, x1: gradientBox.x0 + Math.floor(Math.min(30, textWidth / 3)) }
+  const rightBox: Box = { ...gradientBox, x0: gradientBox.x0 + Math.floor(Math.max(textWidth - 30, textWidth * 2 / 3)) }
   expect(countIn(px, leftBox, isYellow)).toBeGreaterThan(10)
   expect(countIn(px, rightBox, isMagenta)).toBeGreaterThan(10)
   expect(countIn(px, rightBox, isYellow)).toBe(0)

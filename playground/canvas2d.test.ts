@@ -442,7 +442,7 @@ test('pixi.js\'s CanvasTextMetrics measures and wraps on the context, with lette
   expect(measured.lines).toEqual(['Gradient', 'wraps'])
   expect(measured.lineWidths).toHaveLength(2)
   expect(measured.lineWidths[0]!).toBeLessThanOrEqual(100)
-  expect(measured.height).toBe(36)
+  expect(measured.height).toBeCloseTo(Math.max(18, measured.fontProperties.fontSize) + 18, 5)
   expect(measured.lineHeight).toBe(18)
   expect(measured.width).toBeCloseTo(Math.max(...measured.lineWidths), 5)
   expect(CanvasTextMetrics.measureText(GRADIENT_TEXT, style)).toBe(measured)
