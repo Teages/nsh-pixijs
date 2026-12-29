@@ -8,13 +8,28 @@
 // tests skip, as the runtime isolation test's surface test does.
 
 import type { NshTextMetrics } from '../src/canvas2d'
-import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, registerFont } from 'nsh-pixijs'
+import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, registerFont, registerPixi } from 'nsh-pixijs'
 import { NativeCanvas2D } from 'nsh-pixijs/native'
 import { beforeAll, expect, test } from 'nsh/test'
-import { BitmapFont, BitmapFontManager, BitmapText, CanvasTextGenerator, CanvasTextMetrics, DOMAdapter, FillGradient, Text, TextStyle } from 'pixi.js'
+import * as PIXI from 'pixi.js'
 import { VirtualCanvas } from '../src/adapter'
 import { NshCanvasGradient, NshCanvasPattern, NshCanvasRenderingContext2D } from '../src/canvas2d'
 import { GRADIENT_TEXT } from './pixi-scene'
+import 'pixi.js/unsafe-eval'
+
+registerPixi(PIXI)
+
+const {
+  BitmapFont,
+  BitmapFontManager,
+  BitmapText,
+  CanvasTextGenerator,
+  CanvasTextMetrics,
+  DOMAdapter,
+  FillGradient,
+  Text,
+  TextStyle,
+} = PIXI
 
 /** A 2 × 2 PNG: red, green on the top row, blue, a transparent texel on the bottom. */
 const QUAD_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR42mP4z8DwHwyBNAgwAABIyQj4xTT9BQAAAABJRU5ErkJggg=='

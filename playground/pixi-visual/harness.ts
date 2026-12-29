@@ -17,13 +17,18 @@
 // reads back from `nsh test --reporter json`.
 
 import type { HeadlessPixiApp } from 'nsh-pixijs'
-import type { Renderer } from 'pixi.js'
+import type { Application, Container as PixiContainer, Renderer } from 'pixi.js'
 import type { TestScene } from './types'
 // eslint-disable-next-line unicorn/prefer-node-protocol -- NSH's test typings declare the module as 'zlib'
 import { deflateSync, inflateSync } from 'zlib'
-import { createHeadlessPixiApp, ensurePixiRuntime } from 'nsh-pixijs'
+import { createHeadlessPixiApp, ensurePixiRuntime, registerPixi } from 'nsh-pixijs'
 import { beforeAll, test } from 'nsh/test'
-import { Assets, Container, DOMAdapter, Graphics, TexturePool } from 'pixi.js'
+import * as PIXI from 'pixi.js'
+import 'pixi.js/unsafe-eval'
+
+registerPixi(PIXI)
+
+const { Assets, Container, DOMAdapter, Graphics, TexturePool } = PIXI
 
 /** A scene to run: its id (upstream's rule), its category (its directory under `scenes/`), its path there, and the scene. */
 export interface VisualScene {
@@ -117,9 +122,9 @@ async function runScene(entry: VisualScene, input: VisualRunInput): Promise<void
   const resolution = options.resolution ?? 1
   const limit = scene.pixelMatch ?? PIXEL_MATCH
 
-  let headless: HeadlessPixiApp | undefined
+  let headless: HeadlessPixiApp<Application> | undefined
   try {
-    headless = await createHeadlessPixiApp({
+    headless = await createHeadlessPixiApp<Application>({
       ...RENDERER_OPTIONS,
       ...options,
       width,
@@ -182,9 +187,9 @@ async function runScene(entry: VisualScene, input: VisualRunInput): Promise<void
 }
 
 /** Upstream's `waitForPendingHTMLText`: every HTMLText's in-flight texture, awaited. */
-async function waitForPendingHTMLText(container: Container, renderer: Renderer): Promise<void> {
+async function waitForPendingHTMLText(container: PixiContainer, renderer: Renderer): Promise<void> {
   const promises: Promise<unknown>[] = []
-  const visit = (c: Container): void => {
+  const visit = (c: PixiContainer): void => {
     if (c.renderPipeId === 'htmlText') {
       const gpuData = (c as unknown as { _gpuData: Record<number, { texturePromise?: Promise<unknown> }> })._gpuData[renderer.uid]
       if (gpuData?.texturePromise)

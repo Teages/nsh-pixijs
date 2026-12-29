@@ -2,10 +2,14 @@
 // once per engine (`ensurePixiRuntime`) and only where it is missing: a real
 // browser keeps its own `navigator`, `document`, events and WebGPU globals.
 //
-// What is installed: `pixi.js/unsafe-eval` (every renderer's constructor
-// refuses an engine without `new Function` until it is imported); WebGPU's
-// bitmask constants (`GPUBufferUsage`, ...), which `pixi.js` reads as
-// globals; a `navigator` with `userAgent` and the `gpu` of the `PixiView`
+// The app imports `pixi.js/unsafe-eval` (every renderer's constructor
+// refuses an engine without `new Function` until it is imported) and hands
+// its `pixi.js` module to `registerPixi()`; `ensurePixiRuntime` installs the
+// shims below and wires the module's `DOMAdapter` and `CanvasTextMetrics`.
+//
+// What is installed: WebGPU's bitmask constants (`GPUBufferUsage`, ...),
+// which `pixi.js` reads as globals; a `navigator` with `userAgent` and the
+// `gpu` of the `PixiView`
 // initializing; a `document` that is an `EventTarget` (the `EventSystem`
 // listens on it) and makes canvases; the global `addEventListener`/
 // `removeEventListener` (it listens on the global for `pointerup`, and
@@ -19,17 +23,17 @@
 // `FontFaceSet` of `fonts.ts`. Last, the `DOMAdapter` of `adapter.ts` takes
 // the browser's place.
 
-/// <reference path="./pixi-unsafe-eval.d.ts" />
 /// <reference path="./globals.d.ts" />
 /// <reference path="./gpu/webgpu.d.ts" />
 import type { NativeImageBitmap } from 'nsh-pixijs/native'
-import { CanvasTextMetrics, DOMAdapter } from 'pixi.js'
+import type { PixiModule } from './pixi'
 import { nshPixiAdapter, VirtualCanvas } from './adapter'
 import { NshCanvasRenderingContext2D } from './canvas2d'
 import { hasBrowserDom } from './env'
 import { FontFace, FontFaceSet } from './fonts'
 import { nshGpuBackend } from './gpu/backend'
 import { WEBGPU_CONSTANTS } from './gpu/constants'
+import { getRegisteredPixi, onPixiRegistered } from './pixi'
 import { Segmenter } from './segmenter'
 import { createXmlDivElement, parseXML } from './xml'
 
@@ -518,38 +522,67 @@ class XmlDomParser {
   }
 }
 
-let installing: Promise<void> | undefined
+/** Whether the native shims were installed (`ensurePixiRuntime` ran on native). */
+let installed = false
+/** Whether `Intl.Segmenter` was installed here (QuickJS lacks it), so `CanvasTextMetrics.graphemeSegmenter` is replaced. */
+let installedSegmenter = false
 /** The target behind the global `addEventListener` on native: where the bridge dispatches a `pointerup`, as a browser's window gets it; `undefined` in a browser. */
 let globalTarget: EventTarget | undefined
 
 /**
+ * Points the app's `pixi.js` module at the native shims: its `DOMAdapter`
+ * becomes `nshPixiAdapter` and, when our `Intl.Segmenter` fallback was
+ * installed, its `CanvasTextMetrics.graphemeSegmenter` uses it.
+ */
+function wirePixiModule(pixi: PixiModule): void {
+  pixi.DOMAdapter.set(nshPixiAdapter)
+  if (!installedSegmenter || pixi.CanvasTextMetrics === undefined)
+    return
+  const segmenter = new Segmenter(undefined, { granularity: 'grapheme' })
+  pixi.CanvasTextMetrics.graphemeSegmenter = (text: string) => {
+    const segments: string[] = []
+    for (const item of segmenter.segment(text))
+      segments.push(item.segment)
+    return segments
+  }
+}
+
+// `registerPixi()` may run before or after `ensurePixiRuntime()`: wire a
+// module registered after the runtime was installed.
+onPixiRegistered((pixi) => {
+  if (installed && !hasBrowserDom())
+    wirePixiModule(pixi)
+})
+
+/**
  * Prepares the engine for `pixi.js`, once: on native (QuickJS, no DOM) it
- * imports `pixi.js/unsafe-eval`, installs the globals above and sets the
- * `DOMAdapter`; in a browser, it does nothing. `gpu`, when given, becomes
+ * installs the globals above and wires the app's `pixi.js` module
+ * (`options.pixi`, else the module given to `registerPixi()`) to the
+ * `DOMAdapter` and grapheme segmenter; in a browser, it does nothing. The
+ * app imports `pixi.js/unsafe-eval` itself. `gpu`, when given, becomes
  * `navigator.gpu` (see `setNavigatorGpu`).
  *
  * Await it before a renderer is constructed.
  */
-export async function ensurePixiRuntime(options: { gpu?: GPU } = {}): Promise<void> {
-  if (installing === undefined) {
-    installing = install().catch((error) => {
-      installing = undefined
-      throw error
-    })
+export async function ensurePixiRuntime(options: { gpu?: GPU, pixi?: PixiModule } = {}): Promise<void> {
+  if (!hasBrowserDom() && !installed)
+    install()
+  if (!hasBrowserDom()) {
+    const pixi = options.pixi ?? getRegisteredPixi()
+    if (pixi !== undefined)
+      wirePixiModule(pixi)
   }
-  await installing
   if (options.gpu !== undefined)
     setNavigatorGpu(options.gpu)
 }
 
-async function install(): Promise<void> {
+function install(): void {
   if (hasBrowserDom())
     return
   // `Intl.Segmenter` is ES2022 and absent in QuickJS: install the grapheme
   // cluster segmenter PixiJS's CanvasTextMetrics uses for wrapping and
-  // bitmap fonts, and refresh the segmenter PixiJS captured at import.
+  // bitmap fonts; `wirePixiModule` refreshes the segmenter PixiJS captured.
   const intl = (globalThis as { Intl?: { Segmenter?: unknown } & Record<string, unknown> }).Intl
-  let installedSegmenter = false
   if (intl === undefined) {
     defineGlobal('Intl', { Segmenter })
     installedSegmenter = true
@@ -563,16 +596,6 @@ async function install(): Promise<void> {
     })
     installedSegmenter = true
   }
-  if (installedSegmenter) {
-    const segmenter = new Segmenter(undefined, { granularity: 'grapheme' })
-    CanvasTextMetrics.graphemeSegmenter = (text: string) => {
-      const segments: string[] = []
-      for (const item of segmenter.segment(text))
-        segments.push(item.segment)
-      return segments
-    }
-  }
-  await import('pixi.js/unsafe-eval')
   for (const [name, value] of Object.entries(WEBGPU_CONSTANTS))
     defineGlobal(name, value)
 
@@ -603,8 +626,7 @@ async function install(): Promise<void> {
   defineGlobal('DOMParser', XmlDomParser)
   defineGlobal('FontFace', FontFace)
   defineGlobal('FontFaceSet', FontFaceSet)
-
-  DOMAdapter.set(nshPixiAdapter)
+  installed = true
 }
 
 /** The `EventTarget` behind the global `addEventListener` on native: where a `pointerup` outside any canvas goes; `undefined` in a browser. */

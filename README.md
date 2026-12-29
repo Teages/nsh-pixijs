@@ -15,21 +15,26 @@ Or install directly from GitHub: `nsh add github:Teages/nsh-pixijs`.
 
 ## Usage
 
+`nsh-pixijs` does not import `pixi.js` itself (the installed nshm has no `node_modules/`): import `pixi.js/unsafe-eval`, then pass your app's `pixi.js` module to `registerPixi()`. The whole namespace works, or the tree-shakable subset `{ Application, WebGPURenderer, DOMAdapter, CanvasTextMetrics }` (plus optional `UPDATE_PRIORITY`). Pass the `pixi` prop/option to override the registered module per view or headless app.
+
 Mount a PixiJS scene in a view:
 
 ```tsx
 import type { Application } from 'pixi.js'
-import { PixiView } from 'nsh-pixijs'
-import { Graphics } from 'pixi.js'
+import { PixiView, registerPixi } from 'nsh-pixijs'
+import * as PIXI from 'pixi.js'
+import 'pixi.js/unsafe-eval'
+
+registerPixi(PIXI)
 
 function onReady(app: Application) {
-  const graphics = new Graphics().rect(16, 16, 96, 96).fill(0xFF8800)
+  const graphics = new PIXI.Graphics().rect(16, 16, 96, 96).fill(0xFF8800)
   app.stage.addChild(graphics)
   return () => graphics.destroy()
 }
 
 export function Demo() {
-  return <PixiView style={{ width: 240, height: 240 }} onReady={onReady} />
+  return <PixiView<Application> style={{ width: 240, height: 240 }} onReady={onReady} />
 }
 ```
 
@@ -41,12 +46,13 @@ In a browser there is no surface: the application runs on a real `<canvas>` over
 
 ## Props
 
-`PixiViewProps`:
+`PixiViewProps<TApp extends PixiApplicationLike = PixiApplicationLike>`:
 
 | Prop | Type | Description |
 | --- | --- | --- |
-| `options` | `Partial<ApplicationOptions>` | `Application.init` options over the defaults (`preference: 'webgpu'`, `antialias: true`, the view's size/resolution, the canvas, and on native the device/format). `canvas`, `preference`, `gpu`, `width`, `height`, `resolution` and `format` are owned by the view. |
-| `onReady` | `(app: Application) => void \| (() => void) \| Promise<void \| (() => void)>` | Runs once the application initializes (and again if the device reopens). Build the scene here; an optional returned cleanup runs before the application is destroyed. |
+| `pixi` | `PixiModule<TApp>` | The `pixi.js` module for this view (`registerPixi()`'s module when left out). |
+| `options` | `Partial<PixiApplicationOptions>` | `Application.init` options over the defaults (`preference: 'webgpu'`, `antialias: true`, the view's size/resolution, the canvas, and on native the device/format). `canvas`, `preference`, `gpu`, `width`, `height`, `resolution` and `format` are owned by the view. |
+| `onReady` | `(app: TApp) => void \| (() => void) \| Promise<void \| (() => void)>` | Runs once the application initializes (and again if the device reopens). Build the scene here; an optional returned cleanup runs before the application is destroyed. |
 | `onError` | `(err: unknown) => void` | Called when initialization or rendering throws; rendering errors stop the render loop (`app.start()` restarts it). |
 | `webContainer` | `HTMLElement \| false` | Browser only: where to place the application's `<canvas>` over the view's box (default `document.body`; `false` skips placement so you can mount `app.canvas` yourself). |
 | `surface` | `PixiSurface` | Optional surface for the view to show, e.g. to read `submittedFrames`/`presentedFrames`; the view creates and disposes its own otherwise. |
@@ -55,6 +61,7 @@ In a browser there is no surface: the application runs on a real `<canvas>` over
 
 ## Public API
 
+- **PixiJS module injection**: `registerPixi`, `getRegisteredPixi`, `PixiModule`, `PixiApplicationLike`, `PixiApplicationConstructor`, `PixiApplicationOptions`, `PixiApplicationPluginLike`, `PixiRendererLike`, `PixiTickerLike`
 - **View**: `PixiView`, `PixiSurfaceView`, `PixiViewProps`, `PixiReadyResult`, `PixiSurfaceReady`
 - **Runtime and environment**: `ensurePixiRuntime`, `hasBrowserDom`
 - **Headless testing**: `createHeadlessPixiApp`, `HeadlessPixiApp`, `HeadlessPixiAppOptions`
@@ -94,12 +101,18 @@ The machine's installed families are available to `fontFamily` (`getInstalledFon
 `createHeadlessPixiApp` renders a PixiJS application with no view — in `nsh test`, CI, or any script — into a headless `PixiSurface` through the WebGPU proxy:
 
 ```ts
-import { createHeadlessPixiApp } from 'nsh-pixijs'
+import { createHeadlessPixiApp, registerPixi } from 'nsh-pixijs'
+import * as PIXI from 'pixi.js'
+import 'pixi.js/unsafe-eval'
+
+registerPixi(PIXI)
 
 const app = await createHeadlessPixiApp({ width: 128, height: 128, background: 0x1099BB })
 const pixels = app.renderAndReadback() // width × height × 4 bytes RGBA, rows from the top
 app.destroy()
 ```
+
+Pass `pixi: PIXI` (or the smaller subset) to `createHeadlessPixiApp` to skip global registration; generic `createHeadlessPixiApp<Application>(...)` types `app` as PixiJS's `Application`.
 
 It returns `{ app, surface, device, canvas, renderAndReadback, resize, destroy }`. `renderAndReadback(unpremultiply = true)` renders a frame and returns straight-alpha RGBA bytes; `resize(width, height, resolution)` resizes the surface and renderer. The ticker does not auto-start. The headless app uses the machine's GPU adapter, falling back to Mesa's lavapipe where there is no GPU.
 

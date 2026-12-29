@@ -11,11 +11,34 @@
 // Noto on CI, Arial and PingFang on macOS).
 
 import type { HeadlessPixiApp } from 'nsh-pixijs'
-import type { WebGPURenderer } from 'pixi.js'
+import type { Application, Texture as PixiTexture, WebGPURenderer } from 'pixi.js'
 import type { VirtualCanvas } from '../src/adapter'
-import { createHeadlessPixiApp, createImageBitmap } from 'nsh-pixijs'
+import { createHeadlessPixiApp, createImageBitmap, registerPixi } from 'nsh-pixijs'
 import { afterAll, expect, test } from 'nsh/test'
-import { autoDetectRenderer, BitmapFont, BitmapText, BlurFilter, CanvasSource, ColorMatrixFilter, Container, DOMAdapter, FillGradient, FillPattern, Graphics, Mesh, MeshGeometry, Sprite, Text, Texture, TilingSprite } from 'pixi.js'
+import * as PIXI from 'pixi.js'
+import 'pixi.js/unsafe-eval'
+
+registerPixi(PIXI)
+
+const {
+  autoDetectRenderer,
+  BitmapFont,
+  BitmapText,
+  BlurFilter,
+  CanvasSource,
+  ColorMatrixFilter,
+  Container,
+  DOMAdapter,
+  FillGradient,
+  FillPattern,
+  Graphics,
+  Mesh,
+  MeshGeometry,
+  Sprite,
+  Text,
+  Texture,
+  TilingSprite,
+} = PIXI
 
 const SIZE = 128
 const BACKGROUND = 0x1099BB
@@ -79,7 +102,7 @@ function pngBytes(base64: string): Uint8Array {
 }
 
 /** The 2 × 2 PNG as a texture, decoded in Rust by `createImageBitmap`. */
-async function quadTexture(): Promise<Texture> {
+async function quadTexture(): Promise<PixiTexture> {
   const bitmap = await createImageBitmap(new Blob([
     pngBytes(QUAD_PNG),
   ]))
@@ -87,7 +110,7 @@ async function quadTexture(): Promise<Texture> {
 }
 
 /** The apps the tests made, destroyed together at the end. */
-const apps: HeadlessPixiApp[] = []
+const apps: HeadlessPixiApp<Application>[] = []
 
 afterAll(() => {
   for (const app of apps.reverse())
@@ -96,8 +119,8 @@ afterAll(() => {
 })
 
 /** A headless app of the screen's size over the background, kept until the file's tests end. */
-async function headless(options: { background?: number, backgroundAlpha?: number } = {}): Promise<HeadlessPixiApp> {
-  const app = await createHeadlessPixiApp({
+async function headless(options: { background?: number, backgroundAlpha?: number } = {}): Promise<HeadlessPixiApp<Application>> {
+  const app = await createHeadlessPixiApp<Application>({
     width: SIZE,
     height: SIZE,
     background: options.background ?? BACKGROUND,
@@ -548,7 +571,7 @@ test('a destroyed device is not handed out again: a renderer that hears the devi
   // host, as in a browser. Destroying the first application destroys its device (`pixi.js` destroys
   // a device it asked for); the adapter then refuses a new one at once instead of handing the
   // destroyed one back in a restore loop, and the second renderer's own device stays usable.
-  const { app, destroy } = await createHeadlessPixiApp()
+  const { app, destroy } = await createHeadlessPixiApp<Application>()
   const other = await autoDetectRenderer({ preference: 'webgpu', width: 16, height: 16 }) as WebGPURenderer
   const device = (app.renderer as WebGPURenderer).gpu.device
   const otherDevice = other.gpu.device

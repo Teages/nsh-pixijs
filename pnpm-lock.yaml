@@ -184,10 +184,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      pixi.js:
-        specifier: ^8.24.0
-        version: 8.24.0
     devDependencies:
       '@antfu/eslint-config':
         specifier: ^10.0.0
@@ -207,6 +203,9 @@ importers:
       pixelmatch:
         specifier: ^5.3.0
         version: 5.3.0
+      pixi.js:
+        specifier: ^8.24.0
+        version: 8.24.0
       pngjs:
         specifier: ^7.0.0
         version: 7.0.0

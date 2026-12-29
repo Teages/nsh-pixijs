@@ -82,16 +82,23 @@ jobs:
           node-version: 26.15.1
           cache: pnpm
       # Its TSX is type checked and bundled where it runs: in an app that imports it.
+      # The archive layout (no `node_modules/`) mirrors `nsh add github:`/crates.io.
       - name: Check and build the nshm in an app
         run: |
+          mkdir -p "$RUNNER_TEMP/nshm-pkg"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/nshm-pkg"
           nsh init "$RUNNER_TEMP/app" --template ts --name nshm-check
           cd "$RUNNER_TEMP/app"
-          nsh add --path "$GITHUB_WORKSPACE"
+          nsh add --path "$RUNNER_TEMP/nshm-pkg"
           printf '{"private": true, "type": "module"}\n' > package.json
           pnpm add pixi.js@^8.24.0
           cat > App.tsx <<'EOF'
           import { mount, View } from "nsh";
-          import { PixiView } from "nsh-pixijs";
+          import * as PIXI from "pixi.js";
+          import "pixi.js/unsafe-eval";
+          import { PixiView, registerPixi } from "nsh-pixijs";
+
+          registerPixi(PIXI);
 
           function App() {
             return (
@@ -108,7 +115,7 @@ jobs:
 
   playground:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable

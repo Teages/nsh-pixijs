@@ -5,9 +5,13 @@
 
 import type { Application } from 'pixi.js'
 import { cleanup, signal, Text, View } from 'nsh'
-import { PixiView } from 'nsh-pixijs'
+import { PixiView, registerPixi } from 'nsh-pixijs'
 import { PixiSurface } from 'nsh-pixijs/native'
+import * as PIXI from 'pixi.js'
 import { buildPixiScene, SCENE_COLORS } from './pixi-scene'
+import 'pixi.js/unsafe-eval'
+
+registerPixi(PIXI)
 
 /**
  * A PixiJS v8 scene in a `<PixiView>`: Graphics, a blurred PNG sprite, a
@@ -40,7 +44,7 @@ export function PixiSceneDemo() {
   return (
     <View class="w-full max-w-[480px] items-start gap-2">
       <Text class="text-sm font-medium text-foreground">PixiJS v8 on the GPU surface</Text>
-      <PixiView
+      <PixiView<Application>
         testID="pixi"
         surface={surface}
         style={{ width: '100%', height: 240, borderRadius: 12 }}

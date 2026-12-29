@@ -6,7 +6,7 @@
 // (`NshCanvasRenderingContext2D` over `NativeCanvas2D`), where `pixi.js`
 // draws its text for a texture upload.
 
-import type { Adapter, ICanvas } from 'pixi.js'
+import type { FontFaceSet } from './fonts'
 import type { GpuCanvasContext, WebGPUDevice } from './gpu/webgpu-proxy'
 import { NativeCanvas2D, NativeImageBitmap, PixiSurface, WgpuDevice } from 'nsh-pixijs/native'
 import { NshCanvasRenderingContext2D } from './canvas2d'
@@ -14,6 +14,23 @@ import { nshFontFaceSet } from './fonts'
 import { nshGpuBackend } from './gpu/backend'
 import { createWebGPUDevice, GpuError } from './gpu/webgpu-proxy'
 import { parseXML } from './xml'
+
+/**
+ * The `DOMAdapter` calls `pixi.js` v8 makes, answered on native without
+ * importing the package: `nshPixiAdapter` is handed to the app's registered
+ * `pixi.js` module by `ensurePixiRuntime` (`bootstrap.ts`).
+ */
+export interface NshPixiAdapter {
+  createCanvas: (width?: number, height?: number) => HTMLCanvasElement
+  createImage: () => HTMLImageElement
+  getCanvasRenderingContext2D: () => { prototype: NshCanvasRenderingContext2D }
+  getWebGLRenderingContext: () => null
+  getNavigator: () => { userAgent: string, gpu: GPU | null }
+  getBaseUrl: () => string
+  getFontFaceSet: () => FontFaceSet | null
+  fetch: (url: string | URL | Request, options?: RequestInit) => Promise<Response>
+  parseXML: (xml: string) => Document
+}
 
 /**
  * A canvas without pixels of its own: what `pixi.js` renders into is the
@@ -345,13 +362,13 @@ function baseUrl(): string {
  * as the base URL, the font set of `fonts.ts` (fonts register from their
  * bytes), NSH's `fetch`, and `xml.ts` for `parseXML`.
  */
-export const nshPixiAdapter: Adapter = {
-  createCanvas: (width = 1, height = 1) => new VirtualCanvas({ width, height }) as unknown as ICanvas,
+export const nshPixiAdapter: NshPixiAdapter = {
+  createCanvas: (width = 1, height = 1) => new VirtualCanvas({ width, height }),
   // An image element over the Rust decoder (the global `Image` of `bootstrap.ts`): `src` fetches and decodes it, `decode()` awaits it.
-  createImage: () => new Image() as unknown as ReturnType<Adapter['createImage']>,
-  getCanvasRenderingContext2D: () => NshCanvasRenderingContext2D as unknown as ReturnType<Adapter['getCanvasRenderingContext2D']>,
-  getWebGLRenderingContext: () => null as unknown as ReturnType<Adapter['getWebGLRenderingContext']>,
-  getNavigator: () => navigator as unknown as { userAgent: string, gpu: GPU | null },
+  createImage: () => new Image(),
+  getCanvasRenderingContext2D: () => NshCanvasRenderingContext2D,
+  getWebGLRenderingContext: () => null,
+  getNavigator: () => ({ userAgent: navigator.userAgent, gpu: navigator.gpu ?? null }),
   getBaseUrl: baseUrl,
   getFontFaceSet: () => nshFontFaceSet,
   fetch: (url, options) => fetch(url, options),

@@ -13,14 +13,14 @@
 
 /// <reference path="./globals.d.ts" />
 /// <reference path="./gpu/webgpu.d.ts" />
-import type { ApplicationOptions, ApplicationPlugin, WebGPUOptions } from 'pixi.js'
 import type { WebGPUDevice } from './gpu/webgpu-proxy'
+import type { PixiApplicationLike, PixiApplicationOptions, PixiModule } from './pixi'
 import { PixiSurface, WgpuDevice } from 'nsh-pixijs/native'
-import { Application, WebGPURenderer } from 'pixi.js'
 import { VirtualCanvas } from './adapter'
 import { ensurePixiRuntime, nativeImageOf } from './bootstrap'
 import { nshGpuBackend } from './gpu/backend'
 import { createWebGPUDevice, GpuError } from './gpu/webgpu-proxy'
+import { resolvePixi } from './pixi'
 
 /**
  * What `createHeadlessPixiApp` takes: the `Application.init` options over
@@ -31,19 +31,21 @@ import { createWebGPUDevice, GpuError } from './gpu/webgpu-proxy'
  * `gpu`, `format`, `resizeTo`, `autoDensity` and `autoStart` are the
  * headless app's own.
  */
-export type HeadlessPixiAppOptions = Partial<Omit<ApplicationOptions, 'canvas' | 'preference' | 'gpu' | 'format' | 'resizeTo' | 'autoDensity' | 'autoStart' | 'width' | 'height' | 'resolution'>> & {
+export type HeadlessPixiAppOptions<TApp extends PixiApplicationLike = PixiApplicationLike> = Partial<Omit<PixiApplicationOptions, 'canvas' | 'preference' | 'gpu' | 'format' | 'resizeTo' | 'autoDensity' | 'autoStart' | 'width' | 'height' | 'resolution'>> & {
   /** The screen's width in points (`128`). */
   width?: number
   /** The screen's height in points (`128`). */
   height?: number
   /** Pixels a point (`1`): the surface is `width × resolution` by `height × resolution` pixels. */
   resolution?: number
+  /** The `pixi.js` module to use (`registerPixi()`'s module when left out). */
+  pixi?: PixiModule<TApp>
 }
 
 /** A PixiJS application rendering into a headless surface. */
-export interface HeadlessPixiApp {
+export interface HeadlessPixiApp<TApp extends PixiApplicationLike = PixiApplicationLike> {
   /** The application: its `stage` is the scene's; `app.render()` draws a frame, as `renderAndReadback` does before reading it. */
-  readonly app: Application
+  readonly app: TApp
   /** The surface drawn into: its size in pixels, its format and its frame counts. */
   readonly surface: PixiSurface
   /** The device the renderer draws through (the bridge to the headless device); `readbackRgba` on it is what `renderAndReadback` reads. */
@@ -70,7 +72,8 @@ export interface HeadlessPixiApp {
  * `PixiView` makes it (see there); its options are PixiJS's own defaults
  * (`antialias` off, `resolution` 1) where `options` says nothing else.
  */
-export async function createHeadlessPixiApp(options: HeadlessPixiAppOptions = {}): Promise<HeadlessPixiApp> {
+export async function createHeadlessPixiApp<TApp extends PixiApplicationLike = PixiApplicationLike>(options: HeadlessPixiAppOptions<TApp> = {}): Promise<HeadlessPixiApp<TApp>> {
+  const pixi = resolvePixi(options.pixi)
   const width = options.width ?? 128
   const height = options.height ?? 128
   const resolution = options.resolution ?? 1
@@ -96,14 +99,14 @@ export async function createHeadlessPixiApp(options: HeadlessPixiAppOptions = {}
       return source.nativeCanvas2D
     })
     const gpu = webgpu
-    await ensurePixiRuntime({ gpu: gpu.gpu })
+    await ensurePixiRuntime({ gpu: gpu.gpu, pixi })
     canvas.bindDevice(webgpu.device)
-    const { width: _width, height: _height, resolution: _resolution, ...rest } = options
+    const { width: _width, height: _height, resolution: _resolution, pixi: _pixi, ...rest } = options
     const initOptions = {
       ...rest,
       ...rest.webgpu ?? {},
       preference: 'webgpu',
-      canvas: canvas as unknown as NonNullable<ApplicationOptions['canvas']>,
+      canvas,
       width,
       height,
       resolution,
@@ -112,10 +115,10 @@ export async function createHeadlessPixiApp(options: HeadlessPixiAppOptions = {}
       resizeTo: undefined,
       autoDensity: false,
       autoStart: false,
-    } as Partial<WebGPUOptions>
+    }
 
-    const app = new Application()
-    const renderer = new WebGPURenderer()
+    const app = new pixi.Application()
+    const renderer = new pixi.WebGPURenderer()
     try {
       await renderer.init(initOptions)
     }
@@ -123,10 +126,10 @@ export async function createHeadlessPixiApp(options: HeadlessPixiAppOptions = {}
       (renderer as unknown as { destroy?: (options?: unknown) => void }).destroy?.()
       throw error
     }
-    app.renderer = renderer as unknown as typeof app.renderer
+    app.renderer = renderer as unknown as TApp['renderer']
     // What `Application.init` does once the renderer is there: the application plugins (`ResizePlugin`, `TickerPlugin`, and any added).
-    for (const plugin of (Application as unknown as { _plugins: readonly ApplicationPlugin[] })._plugins)
-      plugin.init.call(app, initOptions as Partial<ApplicationOptions>)
+    for (const plugin of pixi.Application._plugins ?? [])
+      plugin.init.call(app, initOptions)
 
     let scale = resolution
     return {

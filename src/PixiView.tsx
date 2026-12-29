@@ -19,18 +19,18 @@
 import type { JSX, ViewProps, ViewRef } from 'nsh'
 /// <reference path="./globals.d.ts" />
 /// <reference path="./gpu/webgpu.d.ts" />
-import type { ApplicationOptions, ApplicationPlugin, WebGPUOptions } from 'pixi.js'
 import type { HostGpuDevice } from './gpu/backend'
 import type { GpuDevice } from './gpu/webgpu-proxy'
+import type { PixiApplicationLike, PixiApplicationOptions, PixiModule } from './pixi'
 import { cleanup, effect, gpuView, signal, untracked, View } from 'nsh'
 import { PixiSurface } from 'nsh-pixijs/native'
-import { Application, UPDATE_PRIORITY, WebGPURenderer } from 'pixi.js'
 import { VirtualCanvas } from './adapter'
 import { ensurePixiRuntime, nativeImageOf } from './bootstrap'
 import { hasBrowserDom } from './env'
 import { PixiEventBridge } from './events'
 import { nshGpuBackend } from './gpu/backend'
 import { createWebGPUDevice, GpuError } from './gpu/webgpu-proxy'
+import { resolvePixi } from './pixi'
 
 /** What the surface's view reports once its target is known, and again when it changes. */
 export interface PixiSurfaceReady {
@@ -56,7 +56,7 @@ export const PixiSurfaceView = gpuView<{ surfaceId: number }, { ready: PixiSurfa
 /** What `onReady` may return: nothing, or a cleanup to run before the application is destroyed. */
 export type PixiReadyResult = void | (() => void) | Promise<void | (() => void)>
 
-export interface PixiViewProps extends Pick<ViewProps, 'class' | 'style' | 'testID'> {
+export interface PixiViewProps<TApp extends PixiApplicationLike = PixiApplicationLike> extends Pick<ViewProps, 'class' | 'style' | 'testID'> {
   /**
    * The `Application.init` options, over the defaults (`preference: 'webgpu'`,
    * `antialias: true`, the view's size and resolution, the canvas, and on
@@ -64,15 +64,17 @@ export interface PixiViewProps extends Pick<ViewProps, 'class' | 'style' | 'test
    * `eventMode`, ... `canvas`, `preference`, `gpu`, `width`, `height`,
    * `resolution` and `format` are the view's own.
    */
-  options?: Partial<ApplicationOptions>
+  options?: Partial<PixiApplicationOptions>
   /** The application initialized (again, if the view's device was reopened): build the scene. May return a cleanup. */
-  onReady?: (app: Application) => PixiReadyResult
+  onReady?: (app: TApp) => PixiReadyResult
   /** What threw: initializing, or rendering (the render loop stops then; `app.start()` starts it again). */
   onError?: (err: unknown) => void
   /** In a browser: where the application's `<canvas>` is put, over the view's box (`document.body`; `false`: nowhere, mount `app.canvas` yourself). */
   webContainer?: HTMLElement | false
   /** A surface of your own for the view to show, to read its frame counts (`submittedFrames`, `presentedFrames`); one is made here otherwise. */
   surface?: PixiSurface
+  /** The `pixi.js` module for this view (`registerPixi()`'s module when left out). */
+  pixi?: PixiModule<TApp>
   /** Laid out over the box. */
   children?: JSX.Element
 }
@@ -115,7 +117,7 @@ function targetOf(box: Box, ready: PixiSurfaceReady | undefined, native: boolean
 /**
  * A view a PixiJS v8 application renders into (see the module).
  */
-export function PixiView(props: PixiViewProps) {
+export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>(props: PixiViewProps<TApp>) {
   const native = !hasBrowserDom()
   const surface = native
     ? (props.surface ?? new PixiSurface())
@@ -130,7 +132,7 @@ export function PixiView(props: PixiViewProps) {
   /** Set once there is a box (and, on native, a reported target): the session starts then. */
   const readyToStart = signal(false)
   /** The application, once ready: for a test or a parent to read. */
-  const app = signal<Application | undefined>()
+  const app = signal<TApp | undefined>()
   let session: Session | undefined
   let lastTarget: Target | undefined
   let frame: ViewRef | undefined
@@ -192,10 +194,10 @@ export function PixiView(props: PixiViewProps) {
   })
 
   /** Runs the application's renders on its ticker, behind the device check (native) and an error report. */
-  function renderLoop(application: Application, check: () => void) {
+  function renderLoop(application: TApp, check: () => void, pixi: PixiModule<TApp>) {
     let stoppedOnError = false
-    application.ticker.remove(application.render, application)
-    application.ticker.add(() => {
+    application.ticker?.remove(application.render, application)
+    application.ticker?.add(() => {
       check()
       if (stoppedOnError)
         return
@@ -204,10 +206,10 @@ export function PixiView(props: PixiViewProps) {
       }
       catch (error) {
         stoppedOnError = true
-        application.ticker.stop()
+        application.ticker?.stop()
         report(error)
       }
-    }, undefined, UPDATE_PRIORITY.LOW)
+    }, undefined, pixi.UPDATE_PRIORITY?.LOW ?? -25)
   }
 
   /**
@@ -221,31 +223,37 @@ export function PixiView(props: PixiViewProps) {
    * installed `navigator.gpu` (a probe, an app's own check at startup)
    * cached `false` for good. On native there is WebGPU and nothing else.
    */
-  async function bringUp(application: Application, options: Partial<ApplicationOptions>, check: () => void, inBrowser: boolean): Promise<(() => void) | undefined> {
+  async function bringUp(application: TApp, options: Partial<PixiApplicationOptions>, check: () => void, inBrowser: boolean, pixi: PixiModule<TApp>): Promise<(() => void) | undefined> {
     if (inBrowser) {
       await application.init(options)
     }
     else {
-      const { webgpu, ...rest } = options as Partial<ApplicationOptions> & { webgpu?: Partial<WebGPUOptions> }
-      const renderer = new WebGPURenderer()
+      const { webgpu, ...rest } = options as Partial<PixiApplicationOptions> & { webgpu?: Record<string, unknown> }
+      const renderer = new pixi.WebGPURenderer()
       await renderer.init({
         ...rest,
         ...(webgpu ?? {}),
-      } as Partial<WebGPUOptions>)
-      application.renderer = renderer as unknown as typeof application.renderer
+      })
+      application.renderer = renderer as unknown as TApp['renderer']
       // What `Application.init` does once the renderer is there: the application plugins (`ResizePlugin`, `TickerPlugin`, and any added).
-      for (const plugin of (Application as unknown as { _plugins: readonly ApplicationPlugin[] })._plugins)
+      for (const plugin of pixi.Application._plugins ?? [])
         plugin.init.call(application, options)
     }
-    renderLoop(application, check)
+    renderLoop(application, check, pixi)
     const result = await props.onReady?.(application)
     return typeof result === 'function'
       ? result
       : undefined
   }
 
+  /** Starts the application's ticker (`Application.start()`, absent from the structural contract). */
+  function startApplication(application: TApp): void {
+    const start = (application as { start?: () => void }).start
+    start?.call(application)
+  }
+
   /** A session's end: the ticker stops, `onReady`'s cleanup runs, and the application goes (a renderer that failed to initialize is destroyed alone). */
-  function shutDown(application: Application | undefined, initialized: boolean, userCleanup: (() => void) | undefined): void {
+  function shutDown(application: TApp | undefined, initialized: boolean, userCleanup: (() => void) | undefined): void {
     if (application === undefined)
       return
     try {
@@ -254,7 +262,7 @@ export function PixiView(props: PixiViewProps) {
       if (initialized)
         application.destroy()
       else
-        (application as { renderer?: { destroy?: (options?: unknown) => void } }).renderer?.destroy?.()
+        (application as unknown as { renderer?: { destroy?: (options?: unknown) => void } }).renderer?.destroy?.()
     }
     catch (error) {
       console.warn('[nsh-pixijs] PixiView: destroying the application threw', error)
@@ -265,7 +273,7 @@ export function PixiView(props: PixiViewProps) {
   function startNative(target: Target): Session {
     let finished = false
     let initialized = false
-    let instance: Application | undefined
+    let instance: TApp | undefined
     let userCleanup: (() => void) | undefined
     let device: GpuDevice | undefined
     let size = { width: target.width, height: target.height, scale: target.ready.scale }
@@ -287,6 +295,7 @@ export function PixiView(props: PixiViewProps) {
 
     void (async () => {
       try {
+        const pixi = resolvePixi(props.pixi)
         const webgpu = createWebGPUDevice(host, nshGpuBackend, (source) => {
           const image = nativeImageOf(source)
           if (image === undefined)
@@ -300,7 +309,7 @@ export function PixiView(props: PixiViewProps) {
           return source.nativeCanvas2D
         })
         device = webgpu.device
-        await ensurePixiRuntime({ gpu: webgpu.gpu })
+        await ensurePixiRuntime({ gpu: webgpu.gpu, pixi })
         if (finished)
           return
         canvas.bindDevice(device)
@@ -308,7 +317,7 @@ export function PixiView(props: PixiViewProps) {
         const options = {
           antialias: true,
           ...props.options,
-          canvas: canvas as unknown as PixiCanvas,
+          canvas,
           preference: 'webgpu',
           width: target.width,
           height: target.height,
@@ -317,11 +326,11 @@ export function PixiView(props: PixiViewProps) {
           gpu: { adapter: webgpu.adapter, device },
           resizeTo: undefined,
           autoDensity: false,
-        } as Partial<ApplicationOptions>
+        } as Partial<PixiApplicationOptions>
         // The ticker does not start on its own: the render loop goes on it first (with the device check).
         const starting = options.autoStart
         options.autoStart = false
-        const application = new Application()
+        const application = new pixi.Application()
         instance = application
         const cleanupFn = await bringUp(application, options, () => {
           if (host.isCurrent)
@@ -329,7 +338,7 @@ export function PixiView(props: PixiViewProps) {
           // NSH opened a device again: what was made with the old one is no longer usable, and the application is made again.
           console.warn('[nsh-pixijs] the surface\'s device was reopened: the PixiJS application is made again')
           restarts.set(restarts() + 1)
-        }, false)
+        }, false, pixi)
         if (finished) {
           cleanupFn?.()
           try {
@@ -348,7 +357,7 @@ export function PixiView(props: PixiViewProps) {
         userCleanup = cleanupFn
         app.set(application)
         if (starting !== false)
-          application.start()
+          startApplication(application)
       }
       catch (error) {
         if (finished)
@@ -373,7 +382,7 @@ export function PixiView(props: PixiViewProps) {
   function startWeb(target: Target): Session {
     let finished = false
     let initialized = false
-    let instance: Application | undefined
+    let instance: TApp | undefined
     let userCleanup: (() => void) | undefined
     let size = { width: target.width, height: target.height }
     const element = document.createElement('canvas')
@@ -413,24 +422,25 @@ export function PixiView(props: PixiViewProps) {
 
     void (async () => {
       try {
-        await ensurePixiRuntime()
+        const pixi = resolvePixi(props.pixi)
+        await ensurePixiRuntime({ pixi })
         if (finished)
           return
         place()
         const options = {
           antialias: true,
           ...props.options,
-          canvas: element as unknown as PixiCanvas,
+          canvas: element,
           preference: 'webgpu',
           width: target.width,
           height: target.height,
           resizeTo: undefined,
-        } as Partial<ApplicationOptions>
+        } as Partial<PixiApplicationOptions>
         const starting = options.autoStart
         options.autoStart = false
-        const application = new Application()
+        const application = new pixi.Application()
         instance = application
-        const cleanupFn = await bringUp(application, options, () => {}, true)
+        const cleanupFn = await bringUp(application, options, () => {}, true, pixi)
         if (finished) {
           cleanupFn?.()
           try {
@@ -450,7 +460,7 @@ export function PixiView(props: PixiViewProps) {
         userCleanup = cleanupFn
         app.set(application)
         if (starting !== false)
-          application.start()
+          startApplication(application)
       }
       catch (error) {
         if (finished)
@@ -535,6 +545,3 @@ export function PixiView(props: PixiViewProps) {
     </View>
   )
 }
-
-// `pixi.js`'s canvas type, for the casts above (its `ICanvas`: a browser's canvas or the virtual one).
-type PixiCanvas = NonNullable<ApplicationOptions['canvas']>
