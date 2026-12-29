@@ -4,13 +4,35 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 description = "PixiJS integration for Native Shell (NSH)"
-keywords = [ "nshm" ]
+keywords = [
+  "nshm",
+  "pixijs",
+  "webgpu",
+  "graphics"
+]
+categories = [
+  "graphics",
+  "rendering",
+  "gui"
+]
+readme = "README.md"
 repository = "https://github.com/Teages/nsh-pixijs"
 exclude = [
   "/target",
   "/playground",
   "/.agents",
-  "/skills-lock.json"
+  "/skills-lock.json",
+  "/.github",
+  "/.vscode",
+  "/.editorconfig",
+  "/.gitignore",
+  "/.cache",
+  "/.nsh",
+  "/scripts",
+  "/eslint.config.js",
+  "/tsconfig.json",
+  "/package.json",
+  "/pnpm-lock.yaml"
 ]
 
 # The Rust lives in `ext/`, as an app's own does (`nsh init --template mixed`).

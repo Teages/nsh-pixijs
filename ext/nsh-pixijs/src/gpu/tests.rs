@@ -1307,6 +1307,37 @@ fn layer_and_cube_textures_keep_every_layer_and_view() {
 }
 
 #[test]
+fn a_view_base_array_layer_must_be_inside_the_texture() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let texture = device
+        .create_texture(
+            json!({
+                "size": { "width": 4, "height": 4, "depthOrArrayLayers": 2 },
+                "format": "rgba8unorm",
+                "usage": 0x16,
+            })
+            .to_string(),
+        )
+        .expect("a two-layer texture");
+    assert!(
+        device
+            .create_texture_view(
+                texture,
+                Some(json!({ "dimension": "2d", "baseArrayLayer": 1 }).to_string()),
+            )
+            .is_ok()
+    );
+    let error = device
+        .create_texture_view(
+            texture,
+            Some(json!({ "dimension": "2d", "baseArrayLayer": 2 }).to_string()),
+        )
+        .expect_err("base layer 2 is outside 0..2");
+    assert!(error.contains("baseArrayLayer"), "{error}");
+}
+
+#[test]
 fn a_depth_only_view_of_depth_stencil_uses_the_depth_aspect_format() {
     let gpu = Gpu::new();
     let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
@@ -2119,4 +2150,17 @@ fn a_canvas_texture_reads_back_bgra_as_rgba_and_needs_copy_src() {
         .readback_texture_rgba(no_copy_src, None)
         .expect_err("readback needs COPY_SRC");
     assert!(error.contains("COPY_SRC"), "{error}");
+}
+
+#[test]
+fn readback_refuses_a_texture_that_is_not_8_bit_rgba_or_bgra() {
+    let gpu = Gpu::new();
+    let (_surface, _renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let float = device
+        .create_texture(json!({ "size": [2, 2], "format": "r32float", "usage": 0x01 }).to_string())
+        .expect("a float texture");
+    let error = device
+        .readback_texture_rgba(float, None)
+        .expect_err("r32float cannot be read back as RGBA8");
+    assert!(error.contains("r32float"), "{error}");
 }

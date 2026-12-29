@@ -12,9 +12,8 @@
 //! (format, size, scale) there, emitting `ready` once per change.
 //!
 //! Whoever holds the surface draws with the published device into the slot's
-//! back buffer, swaps the two buffers and wakes the view: [`PixiSurface::render_test_frame`],
-//! a rotating triangle standing in for PixiJS's renderer, or a PixiJS
-//! renderer through the `wgpu` bridge (`gpu::WgpuDevice`), which acquires the
+//! back buffer, swaps the two buffers and wakes the view: a PixiJS renderer
+//! through the `wgpu` bridge (`gpu::WgpuDevice`), which acquires the
 //! back buffer ([`SurfaceSlot::acquire_backbuffer`]), draws into it and
 //! presents it ([`SurfaceSlot::present_backbuffer`]). Either way the
 //! renderer's next frame blits the front buffer into the view's target with
@@ -44,17 +43,20 @@ use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker, wgpu};
 use serde_json::json;
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, Buffer, BufferDescriptor, BufferUsages,
-    CommandEncoderDescriptor, Extent3d, FragmentState, Operations, PipelineLayoutDescriptor,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
-    Sampler, ShaderModuleDescriptor, ShaderSource, TextureDescriptor, TextureDimension,
-    TextureFormat, TextureUsages, TextureView, TextureViewDescriptor, VertexState,
+    BindGroupLayoutEntry, BindingResource, Extent3d, FragmentState, Operations,
+    PipelineLayoutDescriptor, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
+    RenderPipelineDescriptor, Sampler, ShaderModuleDescriptor, ShaderSource, TextureDescriptor,
+    TextureDimension, TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
+    VertexState,
 };
+#[cfg(test)]
+use wgpu::{Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor};
 
 /// The name the view's `surfaceId` prop arrives under.
 pub(crate) const SURFACE_ID: &str = "surfaceId";
 
 /// The size of the triangle shader's uniforms ([`TRIANGLE_WGSL`]'s `Uniforms`).
+#[cfg(test)]
 const UNIFORMS_SIZE: u64 = 64;
 
 // --- The table ------------------------------------------------------------------------
@@ -177,8 +179,8 @@ mod headless {
 /// A surface a PixiJS scene draws into offscreen, shown by a GPU view.
 ///
 /// A component makes one (`new PixiSurface()`), draws into it from
-/// `requestAnimationFrame` with [`PixiSurface::render_test_frame`] and mounts
-/// its view with `gpuView("nsh-pixijs/surface", …)`, passing
+/// `requestAnimationFrame` through a `WgpuDevice` and mounts its view with
+/// `gpuView("nsh-pixijs/surface", …)`, passing
 /// [`PixiSurface::id`] as the view's `surfaceId` prop. Dropping it (or
 /// `dispose()`) unregisters it: its view then clears, and draws nothing more.
 #[class]
@@ -246,7 +248,7 @@ impl PixiSurface {
         self.id
     }
 
-    /// Whether `renderTestFrame` can draw: the view prepared a device for
+    /// Whether the surface can be drawn into: the view prepared a device for
     /// the surface and reported the target it blits into.
     #[getter]
     pub fn is_ready(&self) -> bool {
@@ -299,8 +301,7 @@ impl PixiSurface {
             })
     }
 
-    /// The frames submitted to the surface: `renderTestFrame`'s, and the
-    /// ones the `wgpu` bridge presented.
+    /// The frames submitted to the surface through the `wgpu` bridge.
     #[getter]
     pub fn submitted_frames(&self) -> u32 {
         self.slot.submitted_frames.load(Ordering::Relaxed)
@@ -335,7 +336,10 @@ impl PixiSurface {
     pub fn presented_height(&self) -> u32 {
         self.slot.front().map_or(0, |(_, _, height, _)| height)
     }
+}
 
+#[cfg(test)]
+impl PixiSurface {
     /// Draws a frame into the surface's back buffer, with the device the
     /// view published: a triangle turning by `phase` (in turns, any finite
     /// number; its colors turn with it), on a transparent clear. The frame
@@ -654,6 +658,7 @@ impl SurfaceSlot {
     /// Reports `target` as the slot's target, as a view does each frame:
     /// the next frame's buffers are made for it; until then the last frame
     /// presented stays the one shown.
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_target(&self, target: Target) {
         lock(&self.state).target = Some(target);
     }
@@ -792,8 +797,8 @@ impl Target {
     }
 }
 
-/// What the surface's two buffers are for: drawn into (by the triangle or
-/// a PixiJS renderer), sampled by the blit, and copied to or from.
+/// What the surface's two buffers are for: drawn into by a PixiJS renderer,
+/// sampled by the blit, and copied to or from.
 pub(crate) const SURFACE_BUFFER_USAGES: TextureUsages = TextureUsages::RENDER_ATTACHMENT
     .union(TextureUsages::TEXTURE_BINDING)
     .union(TextureUsages::COPY_SRC)
@@ -822,6 +827,7 @@ struct Buffers {
     /// front buffer is one nothing drew, and there is nothing to read back.
     presented: bool,
     /// The triangle's pipeline and what it binds, made when first drawn.
+    #[cfg(test)]
     triangle: Option<Triangle>,
 }
 
@@ -876,6 +882,7 @@ impl Buffers {
             b: make(),
             front_is_a: true,
             presented: false,
+            #[cfg(test)]
             triangle: None,
         }
     }
@@ -907,12 +914,14 @@ impl Buffers {
 
 /// The triangle's pipeline and what it binds, for one device and target
 /// format.
+#[cfg(test)]
 struct Triangle {
     uniforms: Buffer,
     pipeline: RenderPipeline,
     bind_group: BindGroup,
 }
 
+#[cfg(test)]
 impl Triangle {
     /// The triangle's pipeline for `format` and its uniforms, on `device`.
     fn new(device: &wgpu::Device, format: TextureFormat) -> Self {
@@ -983,6 +992,7 @@ impl Triangle {
 /// The triangle shader's uniforms: the turn, the hue the colors start at,
 /// the height-to-width ratio that keeps the triangle round, and a color per
 /// corner.
+#[cfg(test)]
 struct Uniforms {
     angle: f32,
     hue: f32,
@@ -990,6 +1000,7 @@ struct Uniforms {
     colors: [[f32; 3]; 3],
 }
 
+#[cfg(test)]
 impl Uniforms {
     /// As [`TRIANGLE_WGSL`]'s `Uniforms`: 4 floats, then three `vec4<f32>`.
     fn bytes(&self) -> [u8; UNIFORMS_SIZE as usize] {
@@ -1010,6 +1021,7 @@ impl Uniforms {
 }
 
 /// The color of `hue` (in turns) at `saturation` and `value`, each 0 to 1.
+#[cfg(test)]
 pub(crate) fn hsv(hue: f32, saturation: f32, value: f32) -> [f32; 3] {
     let hue = hue.rem_euclid(1.0) * 6.0;
     let chroma = saturation * value;
@@ -1155,6 +1167,7 @@ fn clear() -> Operations<wgpu::Color> {
     }
 }
 
+#[cfg(test)]
 const TRIANGLE_WGSL: &str = r#"
 struct Uniforms {
     angle: f32,

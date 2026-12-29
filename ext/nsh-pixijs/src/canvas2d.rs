@@ -2811,8 +2811,8 @@ impl NativeCanvas2D {
         let canvas_h = i64::from(pixmap.height());
         let x0 = ox.max(0);
         let y0 = oy.max(0);
-        let x1 = (ox + i64::from(width)).min(canvas_w);
-        let y1 = (oy + i64::from(height)).min(canvas_h);
+        let x1 = ox.saturating_add(i64::from(width)).min(canvas_w);
+        let y1 = oy.saturating_add(i64::from(height)).min(canvas_h);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
@@ -5083,6 +5083,23 @@ mod tests {
         // A byte count that is not width × height × 4 is ignored.
         canvas.put_image_data(0.0, 0.0, 2, 2, vec![255, 255, 255, 255]);
         assert_eq!(pixel(&canvas.rgba(), 4, 0, 0), [0, 0, 255, 255]);
+    }
+
+    /// Extreme finite coordinates saturate rather than overflowing.
+    #[test]
+    fn put_image_data_with_extreme_coordinates_is_ignored() {
+        let mut canvas = NativeCanvas2D::new(2, 2);
+        let data = [255u8, 0, 0, 255].repeat(4);
+        canvas.put_image_data(1e30, 1e30, 2, 2, data.clone());
+        canvas.put_image_data(-1e30, -1e30, 2, 2, data);
+        assert!(
+            canvas
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 0])
+        );
     }
 
     /// Measured ink metrics follow font-unit glyph bounds (as browsers

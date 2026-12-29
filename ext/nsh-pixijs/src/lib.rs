@@ -1,7 +1,6 @@
-//! The Rust of `nsh-pixijs`: the count itself, which `src/index.tsx` draws,
-//! the GPU surface a PixiJS scene draws into (`surface`), the `wgpu` bridge
-//! a PixiJS renderer draws through (`gpu`), its image decoder
-//! (`image_decode`) and its Canvas 2D for text (`canvas2d`).
+//! The Rust of `nsh-pixijs`: the GPU surface a PixiJS scene draws into
+//! (`surface`), the `wgpu` bridge a PixiJS renderer draws through (`gpu`),
+//! its image decoder (`image_decode`) and its Canvas 2D for text (`canvas2d`).
 //!
 //! It lives in `ext/nsh-pixijs/src/lib.rs`, where `nsh init --template
 //! mixed` puts an app's Rust; the `[lib] path` in `Cargo.toml` names it, since
@@ -29,7 +28,6 @@ pub use surface::{PixiGpuRenderer, PixiSurface};
 /// What the crate exports to TSX, imported from `nsh-pixijs/native`.
 #[native_module("nsh-pixijs/native")]
 fn native(registry: &mut Registry) {
-    registry.class::<Counter>();
     registry.class::<PixiSurface>();
     registry.class::<WgpuDevice>();
     registry.class::<NativeImageBitmap>();
@@ -38,52 +36,12 @@ fn native(registry: &mut Registry) {
     registry.gpu_renderer("nsh-pixijs/surface", PixiGpuRenderer::new);
 }
 
-/// A count kept in Rust.
-#[class]
-pub struct Counter {
-    count: u32,
-}
-
-#[class]
-impl Counter {
-    /// A counter at 0.
-    pub fn new() -> Self {
-        Counter { count: 0 }
-    }
-
-    /// Adds one; the new count.
-    pub fn increment(&mut self) -> u32 {
-        self.count += 1;
-        self.count
-    }
-
-    /// The count.
-    #[getter]
-    pub fn count(&self) -> u32 {
-        self.count
-    }
-}
-
-impl Default for Counter {
-    fn default() -> Self {
-        Counter::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Counter, registry};
+    use super::registry;
 
     #[test]
-    fn counts_up_from_zero() {
-        let mut counter = Counter::new();
-        assert_eq!(counter.count(), 0);
-        assert_eq!(counter.increment(), 1);
-        assert_eq!(counter.count(), 1);
-    }
-
-    #[test]
-    fn the_set_registers_the_counter_the_surface_and_its_renderer() {
+    fn the_set_registers_the_surface_and_its_renderer() {
         let registry = registry();
         assert!(
             registry
@@ -102,13 +60,17 @@ mod tests {
         let registry = registry();
         let names: Vec<&str> = registry.class_specs().iter().map(|c| c.name).collect();
         for class in [
-            "Counter",
             "PixiSurface",
             "WgpuDevice",
             "NativeImageBitmap",
             "NativeCanvas2D",
+            "NativeCanvasPattern",
         ] {
             assert!(names.contains(&class), "{class} is registered: {names:?}");
         }
+        assert!(
+            !names.contains(&"Counter"),
+            "no template Counter: {names:?}"
+        );
     }
 }

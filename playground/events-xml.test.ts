@@ -1,6 +1,9 @@
 import type { GestureResponderEvent, Modifiers, MouseEvent as NshMouseEvent, WheelEvent as NshWheelEvent, PressEvent, TouchPoint } from 'nsh'
-import { ensurePixiRuntime, parseXML, PixiEventBridge, VirtualCanvas } from 'nsh-pixijs'
+import { ensurePixiRuntime } from 'nsh-pixijs'
 import { beforeAll, expect, test } from 'nsh/test'
+import { VirtualCanvas } from '../src/adapter'
+import { PixiEventBridge } from '../src/events'
+import { parseXML } from '../src/xml'
 
 // The global `PointerEvent` and `WheelEvent` declarations are values (classes
 // installed by `ensurePixiRuntime`), not DOM lib type names.

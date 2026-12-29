@@ -10,8 +10,9 @@
 // counts of ink where it does not (text, in the machine's fonts: DejaVu and
 // Noto on CI, Arial and PingFang on macOS).
 
-import type { HeadlessPixiApp, VirtualCanvas } from 'nsh-pixijs'
+import type { HeadlessPixiApp } from 'nsh-pixijs'
 import type { WebGPURenderer } from 'pixi.js'
+import type { VirtualCanvas } from '../src/adapter'
 import { createHeadlessPixiApp, createImageBitmap } from 'nsh-pixijs'
 import { afterAll, expect, test } from 'nsh/test'
 import { autoDetectRenderer, BitmapFont, BitmapText, BlurFilter, CanvasSource, ColorMatrixFilter, Container, DOMAdapter, FillGradient, FillPattern, Graphics, Mesh, MeshGeometry, Sprite, Text, Texture, TilingSprite } from 'pixi.js'

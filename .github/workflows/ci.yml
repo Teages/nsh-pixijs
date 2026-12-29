@@ -69,12 +69,11 @@ jobs:
           pnpm add pixi.js@^8.24.0
           cat > App.tsx <<'EOF'
           import { mount, View } from "nsh";
-          import { CounterButton, PixiView } from "nsh-pixijs";
+          import { PixiView } from "nsh-pixijs";
 
           function App() {
             return (
               <View class="flex-1 items-center justify-center gap-4 bg-background">
-                <CounterButton label="Press it" />
                 <PixiView style={{ width: 240, height: 240 }} />
               </View>
             );

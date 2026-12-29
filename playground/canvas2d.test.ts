@@ -5,13 +5,15 @@
 //
 // A headless run's test engine has the native module (and the machine's
 // fonts); under `--target` the native module runs in the app alone, and these
-// tests skip, as the probe's surface test does.
+// tests skip, as the runtime isolation test's surface test does.
 
-import type { NshTextMetrics } from 'nsh-pixijs'
-import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, NshCanvasGradient, NshCanvasPattern, NshCanvasRenderingContext2D, registerFont, VirtualCanvas } from 'nsh-pixijs'
+import type { NshTextMetrics } from '../src/canvas2d'
+import { createImageBitmap, ensurePixiRuntime, FontFace, getInstalledFontFamilies, Image, registerFont } from 'nsh-pixijs'
 import { NativeCanvas2D } from 'nsh-pixijs/native'
 import { beforeAll, expect, test } from 'nsh/test'
 import { BitmapFont, BitmapFontManager, BitmapText, CanvasTextGenerator, CanvasTextMetrics, DOMAdapter, FillGradient, Text, TextStyle } from 'pixi.js'
+import { VirtualCanvas } from '../src/adapter'
+import { NshCanvasGradient, NshCanvasPattern, NshCanvasRenderingContext2D } from '../src/canvas2d'
 import { GRADIENT_TEXT } from './pixi-scene'
 
 /** A 2 × 2 PNG: red, green on the top row, blue, a transparent texel on the bottom. */

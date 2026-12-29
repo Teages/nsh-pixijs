@@ -86,12 +86,6 @@ impl NativeImageBitmap {
         })
     }
 
-    /// Its id.
-    #[getter]
-    pub fn id(&self) -> u32 {
-        self.id
-    }
-
     /// Its width in pixels; 0 once closed.
     #[getter]
     pub fn width(&self) -> u32 {
@@ -102,17 +96,6 @@ impl NativeImageBitmap {
     #[getter]
     pub fn height(&self) -> u32 {
         self.image.as_ref().map_or(0, |image| image.height())
-    }
-
-    /// Whether `close` was called.
-    #[getter]
-    pub fn is_closed(&self) -> bool {
-        self.image.is_none()
-    }
-
-    /// Its pixels, rows of RGBA from the top left; throws once closed.
-    pub fn rgba(&self) -> Result<Vec<u8>, String> {
-        self.pixels().map(|image| image.as_raw().clone())
     }
 
     /// `ImageBitmap.close()`: drops the pixels now.
@@ -138,6 +121,24 @@ impl NativeImageBitmap {
         )
         .map_err(|e| format!("the image could not be encoded as PNG: {e}"))?;
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+impl NativeImageBitmap {
+    /// Its id.
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// Whether `close` was called.
+    pub fn is_closed(&self) -> bool {
+        self.image.is_none()
+    }
+
+    /// Its pixels, rows of RGBA from the top left; throws once closed.
+    pub fn rgba(&self) -> Result<Vec<u8>, String> {
+        self.pixels().map(|image| image.as_raw().clone())
     }
 }
 

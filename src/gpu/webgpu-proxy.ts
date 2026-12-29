@@ -990,9 +990,14 @@ export class GpuCanvasContext implements globalThis.GPUCanvasContext {
     const device = configuration.device as GpuDevice
     if (!(device instanceof GpuDevice))
       throw new GpuError('GPUCanvasContext.configure: the device is not one of this backend')
+    if (device !== this.deviceRef && device.isDestroyed)
+      throw new GpuError('GPUCanvasContext.configure: the device is destroyed')
+    // A configured canvas starts a new frame/format: its old off-screen texture
+    // is let go while the device/bridge it was made on is still alive.
+    this.canvasTexture?.destroy()
+    this.canvasTexture = undefined
+    this.canvasTextureKey = ''
     if (device !== this.deviceRef) {
-      if (device.isDestroyed)
-        throw new GpuError('GPUCanvasContext.configure: the device is destroyed')
       // As in a browser, a canvas may be configured with any device of the
       // adapter from now on; its textures come from that device's surface.
       this.deviceRef.detachContext(this)
@@ -1003,10 +1008,6 @@ export class GpuCanvasContext implements globalThis.GPUCanvasContext {
     }
     this.configuration = configuration
     this.texture = undefined
-    // A configured canvas starts a new frame/format: its old off-screen texture is let go.
-    this.canvasTexture?.destroy()
-    this.canvasTexture = undefined
-    this.canvasTextureKey = ''
   }
 
   unconfigure(): void {

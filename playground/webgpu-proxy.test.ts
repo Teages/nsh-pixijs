@@ -1,6 +1,7 @@
-import type { HostGpuBackend, HostGpuDevice } from 'nsh-pixijs'
-import { createWebGPUDevice, GPUBufferUsage, GPUColorWrite, GPUShaderStage, GPUTextureUsage } from 'nsh-pixijs'
+import type { HostGpuBackend, HostGpuDevice } from '../src/gpu/backend'
 import { expect, test } from 'nsh/test'
+import { GPUBufferUsage, GPUColorWrite, GPUShaderStage, GPUTextureUsage } from '../src/gpu/constants'
+import { createWebGPUDevice } from '../src/gpu/webgpu-proxy'
 
 interface WriteRecord {
   bufferId: number

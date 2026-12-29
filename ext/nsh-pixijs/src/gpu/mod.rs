@@ -25,27 +25,29 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, mpsc},
-    time::Duration,
+    sync::Arc,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{sync::mpsc, time::Duration};
 
 use nsh_core::prelude::*;
 use nsh_gpu::wgpu;
 use serde_json::json;
 use wgpu::{
     AddressMode, BindingResource, BlendState, BufferBinding, BufferUsages, ColorTargetState,
-    CommandBuffer, CompareFunction, Extent3d, FilterMode, FragmentState, MapMode, MipmapFilterMode,
-    MultisampleState, Origin3d, PipelineCompilationOptions, PolygonMode, PrimitiveState,
-    RenderBundle, RenderPipeline, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor,
-    ShaderSource, StencilFaceState, StencilState, TexelCopyBufferInfo, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureUsages, TextureViewDescriptor,
-    TextureViewDimension, VertexState,
+    CommandBuffer, CompareFunction, Extent3d, FilterMode, FragmentState, MipmapFilterMode,
+    MultisampleState, PipelineCompilationOptions, PolygonMode, PrimitiveState, RenderBundle,
+    RenderPipeline, SamplerDescriptor, ShaderModule, ShaderModuleDescriptor, ShaderSource,
+    StencilFaceState, StencilState, TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect,
+    TextureUsages, TextureViewDescriptor, TextureViewDimension, VertexState,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use wgpu::{MapMode, Origin3d, TexelCopyBufferInfo};
 
 use crate::{
     canvas2d::NativeCanvas2D,
     image_decode::{self, NativeImageBitmap},
-    surface::{self, Handle, PixiSurface, SURFACE_BUFFER_USAGES, SurfaceSlot},
+    surface::{Handle, PixiSurface, SURFACE_BUFFER_USAGES, SurfaceSlot},
 };
 use convert::{
     BindGroupDesc, BindGroupLayoutDesc, BitmapCopy, BlendComponent, ComputePipelineDesc,
@@ -110,6 +112,8 @@ pub(crate) struct TextureRes {
     pub(crate) dimension: wgpu::TextureDimension,
     pub(crate) size: Extent3d,
     pub(crate) mip_level_count: u32,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) sample_count: u32,
     pub(crate) usage: TextureUsages,
 }
 
@@ -208,13 +212,6 @@ impl WgpuDevice {
     /// the view, before its first frame).
     pub fn new(surface: &PixiSurface) -> Result<Self, String> {
         Self::of_slot(surface.surface_slot())
-    }
-
-    /// The same, for the surface `surfaceId` names ([`PixiSurface::id`]).
-    pub fn from_surface_id(surface_id: u32) -> Result<Self, String> {
-        surface::slot(surface_id)
-            .ok_or_else(|| format!("no surface {surface_id}: dropped, or never made"))
-            .and_then(Self::of_slot)
     }
 
     fn of_slot(slot: Arc<SurfaceSlot>) -> Result<Self, String> {
@@ -324,6 +321,7 @@ impl WgpuDevice {
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
+                        sample_count: 1,
                         usage: SURFACE_BUFFER_USAGES,
                     },
                 );
@@ -413,6 +411,24 @@ impl WgpuDevice {
             return Err(format!(
                 "texture {texture_id} is {dimension:?}: only a 2D texture can be read back into a canvas",
                 dimension = texture.dimension
+            ));
+        }
+        if texture.sample_count != 1 {
+            return Err(format!(
+                "texture {texture_id} has {} samples: only a single-sample texture can be read back into a canvas",
+                texture.sample_count
+            ));
+        }
+        if !matches!(
+            texture.format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Rgba8UnormSrgb
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            return Err(format!(
+                "texture {texture_id} is {}: only an 8-bit RGBA or BGRA texture can be read back into a canvas",
+                convert::webgpu_format(texture.format)
             ));
         }
         let size = texture.mip_size(0);
@@ -629,6 +645,7 @@ impl WgpuDevice {
                 dimension,
                 size,
                 mip_level_count: desc.mip_level_count,
+                sample_count: desc.sample_count,
                 usage,
             },
         );
@@ -699,6 +716,12 @@ impl WgpuDevice {
                 {
                     return Err(format!(
                         "texture {texture_id}: a {dimension:?} view has arrayLayerCount 1, not {count}"
+                    ));
+                }
+                if desc.base_array_layer >= layers {
+                    return Err(format!(
+                        "texture {texture_id} has {layers} layers: the view's baseArrayLayer {} is outside",
+                        desc.base_array_layer
                     ));
                 }
                 (desc.base_array_layer, None)
@@ -1711,6 +1734,16 @@ impl WgpuDevice {
         let id = self.fresh_id();
         self.layouts.insert(id, layout);
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+impl WgpuDevice {
+    /// The device `surface_id` names ([`PixiSurface::id`]).
+    pub(crate) fn from_surface_id(surface_id: u32) -> Result<Self, String> {
+        crate::surface::slot(surface_id)
+            .ok_or_else(|| format!("no surface {surface_id}: dropped, or never made"))
+            .and_then(Self::of_slot)
     }
 }
 

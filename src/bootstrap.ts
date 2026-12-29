@@ -19,9 +19,10 @@
 // `FontFaceSet` of `fonts.ts`. Last, the `DOMAdapter` of `adapter.ts` takes
 // the browser's place.
 
-import type { NativeImageBitmap } from 'nsh-pixijs/native'
+/// <reference path="./pixi-unsafe-eval.d.ts" />
 /// <reference path="./globals.d.ts" />
 /// <reference path="./gpu/webgpu.d.ts" />
+import type { NativeImageBitmap } from 'nsh-pixijs/native'
 import { CanvasTextMetrics, DOMAdapter } from 'pixi.js'
 import { nshPixiAdapter, VirtualCanvas } from './adapter'
 import { NshCanvasRenderingContext2D } from './canvas2d'
