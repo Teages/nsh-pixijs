@@ -67,13 +67,23 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: nshm-cargo
-          cache-targets: false
+      - name: Record Rust version
+        id: rustc
+        run: echo "version=$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
       - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
+        id: nsh
         with:
           version: '0.11'
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ${{ runner.temp }}/nshm-target
+          key: ${{ runner.os }}-nsh-nshm-v2-rust-${{ steps.rustc.outputs.version }}-nsh-${{ steps.nsh.outputs.version }}-${{ hashFiles('Cargo.toml', 'nsh.json', 'ext/nsh-pixijs/src/**/*.rs') }}
+          restore-keys: |
+            ${{ runner.os }}-nsh-nshm-v2-rust-${{ steps.rustc.outputs.version }}-nsh-${{ steps.nsh.outputs.version }}-
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 12.26.0
@@ -84,6 +94,8 @@ jobs:
       # Its TSX is type checked and bundled where it runs: in an app that imports it.
       # The archive layout (no `node_modules/`) mirrors `nsh add github:`/crates.io.
       - name: Check and build the nshm in an app
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nshm-target
         run: |
           mkdir -p "$RUNNER_TEMP/nshm-pkg"
           git archive HEAD | tar -x -C "$RUNNER_TEMP/nshm-pkg"
@@ -119,22 +131,29 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Record Rust version
+        id: rustc
+        run: echo "version=$(rustc -V | awk '{print $2}')" >> "$GITHUB_OUTPUT"
       - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
+        id: nsh
         with:
           version: '0.11'
+      # `nsh check playground` runs `cargo check` into root `target/` and sets
+      # `CARGO_TARGET_DIR=playground/target` for the generated describe & test
+      # workspaces in `playground/.nsh/rust*`.
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ~/.nsh/builds
+            target
+            playground/target
             playground/.nsh/rust
             playground/.nsh/rust-describe
-            playground/.nsh/test
-          key: ${{ runner.os }}-nsh-playground-${{ hashFiles('Cargo.toml', 'playground/nsh.json', 'playground/nsh.lock', 'ext/nsh-pixijs/src/**/*.rs') }}
+          key: ${{ runner.os }}-nsh-playground-v2-rust-${{ steps.rustc.outputs.version }}-nsh-${{ steps.nsh.outputs.version }}-${{ hashFiles('Cargo.toml', 'playground/nsh.json', 'playground/nsh.lock', 'ext/nsh-pixijs/src/**/*.rs') }}
           restore-keys: |
-            ${{ runner.os }}-nsh-playground-
+            ${{ runner.os }}-nsh-playground-v2-rust-${{ steps.rustc.outputs.version }}-nsh-${{ steps.nsh.outputs.version }}-
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
         with:
           version: 12.26.0
