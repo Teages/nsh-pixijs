@@ -1112,8 +1112,14 @@ pub fn limits_json(limits: wgpu::Limits) -> String {
         "maxBufferSize": limits.max_buffer_size,
         "maxDynamicUniformBuffersPerPipelineLayout": limits.max_dynamic_uniform_buffers_per_pipeline_layout,
         "maxDynamicStorageBuffersPerPipelineLayout": limits.max_dynamic_storage_buffers_per_pipeline_layout,
-        "maxSampledTexturesPerShaderStage": limits.max_sampled_textures_per_shader_stage,
-        "maxSamplersPerShaderStage": limits.max_samplers_per_shader_stage,
+        // WebGPU devices default to 16 sampled textures and 16 samplers per
+        // shader stage unless higher limits are requested; PixiJS's batch
+        // shader generates one WGSL binding and `switch` branch per slot up to
+        // `min(maxSampledTexturesPerShaderStage, maxSamplersPerShaderStage)`.
+        // Vulkan adapters (including Mesa lavapipe) advertise hundreds of
+        // thousands here, which explodes PixiJS's WGSL shader size and OOMs JS.
+        "maxSampledTexturesPerShaderStage": limits.max_sampled_textures_per_shader_stage.min(16),
+        "maxSamplersPerShaderStage": limits.max_samplers_per_shader_stage.min(16),
         "maxStorageBuffersPerShaderStage": limits.max_storage_buffers_per_shader_stage,
         "maxStorageTexturesPerShaderStage": limits.max_storage_textures_per_shader_stage,
         "maxUniformBuffersPerShaderStage": limits.max_uniform_buffers_per_shader_stage,
@@ -1620,6 +1626,29 @@ mod tests {
             serde_json::from_str(&limits_json(wgpu::Limits::default())).expect("valid JSON");
         assert!(limits.get("maxTextureDimension2D").is_some());
         assert!(limits.get("minUniformBufferOffsetAlignment").is_some());
+
+        // Vulkan / lavapipe adapters advertise huge per-stage texture/sampler
+        // limits; clamp to WebGPU's 16-slot default so PixiJS batch shaders stay
+        // bounded, while keeping smaller limits intact.
+        let vulkan = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 500_000,
+            max_samplers_per_shader_stage: 4_000,
+            ..wgpu::Limits::default()
+        };
+        let clamped: serde_json::Value =
+            serde_json::from_str(&limits_json(vulkan)).expect("valid JSON");
+        assert_eq!(clamped["maxSampledTexturesPerShaderStage"], 16);
+        assert_eq!(clamped["maxSamplersPerShaderStage"], 16);
+
+        let small = wgpu::Limits {
+            max_sampled_textures_per_shader_stage: 8,
+            max_samplers_per_shader_stage: 8,
+            ..wgpu::Limits::default()
+        };
+        let kept: serde_json::Value =
+            serde_json::from_str(&limits_json(small)).expect("valid JSON");
+        assert_eq!(kept["maxSampledTexturesPerShaderStage"], 8);
+        assert_eq!(kept["maxSamplersPerShaderStage"], 8);
 
         assert_eq!(features_json(wgpu::Features::empty()), "[]");
         let features: serde_json::Value = serde_json::from_str(&features_json(
