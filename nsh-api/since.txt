@@ -1,0 +1,142 @@
+# The version of nsh-pixijs that first offered each declaration and member of
+# nsh-api/types/, by the names `nsh compat` reports them. Written by
+# `nsh compat record`: do not edit.
+nsh-pixijs/native.d.ts: NativeCanvas2D 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.[Symbol.dispose 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.beginPath 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.clearRect 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.closePath 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.constructor 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.dispose 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.drawCanvas2d 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.drawImageBitmap 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.drawSelf 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.fill 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.fillRect 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.fillText 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.get font 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.get height 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.get letterSpacing 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.get textAlign 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.get textBaseline 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.get width 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.lineTo 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.measureText 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.moveTo 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.putImageData 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.rect 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.resetTransform 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.resize 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.restore 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.rgba 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.rotate 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.save 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.scale 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setFillColor 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setFillGradient 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setFillPattern 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setFont 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setGlobalCompositeOperation 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setLetterSpacing 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setLineCap 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setLineJoin 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setLineWidth 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setMiterLimit 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setShadow 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setStrokeColor 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setStrokeGradient 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setStrokePattern 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setTextAlign 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setTextBaseline 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.setTransform 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.static fontFamilies 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.static hasSystemFonts 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.static registerFont 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.static registerFontAs 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.static registerFontFace 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.stroke 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.strokeRect 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.strokeText 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.transform 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.translate 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvasPattern 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvasPattern.[Symbol.dispose 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvasPattern.constructor 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvasPattern.dispose 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvasPattern.setTransform 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvasPattern.static fromCanvas2d 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.[Symbol.dispose 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.close 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.constructor 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.dispose 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.get height 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.get width 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.static fromRgba 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.toPng 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.[Symbol.dispose 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.constructor 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.dispose 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get deviceGeneration 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get format 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get height 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get id 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get isReady 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get presentedFrames 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get presentedHeight 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get presentedWidth 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get scale 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get submittedFrames 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get webgpuFormat 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.get width 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.resizeHeadless 0.1.0
+nsh-pixijs/native.d.ts: PixiSurface.static newHeadless 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.[Symbol.dispose 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.acquireSurfaceTexture 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.computePipelineGetBindGroupLayout 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.constructor 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.copyCanvas2dToTexture 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.copyImageBitmapToTexture 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createBindGroup 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createBindGroupLayout 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createBuffer 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createComputePipeline 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createPipelineLayout 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createRenderPipeline 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createSampler 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createShaderModule 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createTexture 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.createTextureView 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyBindGroup 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyBindGroupLayout 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyBuffer 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyComputePipeline 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyPipelineLayout 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyRenderBundle 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyRenderPipeline 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroySampler 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyShaderModule 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyTexture 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.destroyTextureView 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.dispose 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.featuresJson 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.finishCommandEncoder 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.finishRenderBundle 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.get deviceGeneration 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.get isCurrent 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.get presentedHeight 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.get presentedWidth 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.get surfaceId 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.limitsJson 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.popErrorScope 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.preferredFormat 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.present 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.pushErrorScope 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.readbackRgba 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.readbackTextureRgba 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.renderPipelineGetBindGroupLayout 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.submit 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.writeBuffer 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.writeTexture 0.1.0
