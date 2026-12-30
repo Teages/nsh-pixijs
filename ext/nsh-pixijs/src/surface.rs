@@ -413,6 +413,7 @@ impl PixiSurface {
         }
         handle.queue.submit(Some(encoder.finish()));
         state.buffers.as_mut().expect("just made").swap();
+        state.retained_front = None;
         drop(state);
         self.slot.submitted(&handle);
         true
@@ -488,6 +489,7 @@ impl PixiGpuRenderer {
         });
         // Textures belong to the device that made them.
         state.buffers = None;
+        state.retained_front = None;
         // Counted under the lock, so a `WgpuDevice` never pairs a device
         // with the generation of another.
         slot.device_generation.fetch_add(1, Ordering::Relaxed);
@@ -560,14 +562,24 @@ impl GpuRenderer for PixiGpuRenderer {
             }
             let generation = slot.device_generation.load(Ordering::Relaxed);
             // The buffer to show, taken out of the lock: which of the two it
-            // is names the bind group made for it.
+            // is names the bind group made for it. Only a presented buffer is
+            // blitted; while a resized backbuffer is being drawn, the last
+            // presented frame for this device stays shown instead of flashing
+            // blank.
             front = state
                 .buffers
                 .as_ref()
-                .filter(|buffers| buffers.generation == generation)
+                .filter(|buffers| buffers.generation == generation && buffers.presented)
                 .map(|buffers| {
                     let (front, which) = buffers.front();
                     (front.view.clone(), which, generation)
+                })
+                .or_else(|| {
+                    state
+                        .retained_front
+                        .as_ref()
+                        .filter(|retained| retained.generation == generation)
+                        .map(|retained| (retained.buffer.view.clone(), retained.which, generation))
                 });
         }
         // The target's view, out of the frame: the encoder is borrowed for
@@ -652,6 +664,7 @@ impl SurfaceSlot {
         });
         state.target = Some(target);
         state.buffers = None;
+        state.retained_front = None;
         self.device_generation.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -665,22 +678,37 @@ impl SurfaceSlot {
 
     /// The frame shown now: the front buffer's texture with its width,
     /// height and format, once one was presented into the current buffers
-    /// (the device's and the target's); `None` before, and after the device
-    /// changed.
+    /// (the device's and the target's), or the last presented frame retained
+    /// across a resize while the new size's first frame is still being drawn;
+    /// `None` before the first present, and after the device changed.
     pub(crate) fn front(&self) -> Option<(Arc<wgpu::Texture>, u32, u32, TextureFormat)> {
         let state = lock(&self.state);
         let generation = self.device_generation.load(Ordering::Relaxed);
-        let buffers = state
+        if let Some(buffers) = state
             .buffers
             .as_ref()
-            .filter(|buffers| buffers.generation == generation && buffers.presented)?;
-        let (front, _) = buffers.front();
-        Some((
-            front.texture.clone(),
-            buffers.target.width,
-            buffers.target.height,
-            buffers.target.format,
-        ))
+            .filter(|buffers| buffers.generation == generation && buffers.presented)
+        {
+            let (front, _) = buffers.front();
+            return Some((
+                front.texture.clone(),
+                buffers.target.width,
+                buffers.target.height,
+                buffers.target.format,
+            ));
+        }
+        state
+            .retained_front
+            .as_ref()
+            .filter(|retained| retained.generation == generation)
+            .map(|retained| {
+                (
+                    retained.buffer.texture.clone(),
+                    retained.target.width,
+                    retained.target.height,
+                    retained.target.format,
+                )
+            })
     }
 
     /// The back buffer to draw the next frame into: its texture, its view,
@@ -704,6 +732,7 @@ impl SurfaceSlot {
             return false;
         };
         buffers.swap();
+        state.retained_front = None;
         let handle = state.handle.clone();
         drop(state);
         if let Some(handle) = handle {
@@ -743,12 +772,23 @@ impl SurfaceSlot {
 }
 
 /// The slot's state, locked as one: what the renderer published, the target
-/// it reported and the buffers made of the two.
+/// it reported, the current buffers made for it, and any previous presented
+/// front buffer retained across a resize until the new size presents.
 #[derive(Default)]
 struct State {
     handle: Option<Handle>,
     target: Option<Target>,
     buffers: Option<Buffers>,
+    retained_front: Option<RetainedFront>,
+}
+
+/// The last presented front buffer kept alive across a target resize so the
+/// view keeps blitting it until the new-size back buffer is actually presented.
+struct RetainedFront {
+    generation: u32,
+    target: Target,
+    buffer: SurfaceBuffer,
+    which: usize,
 }
 
 /// What the renderer publishes for the surface's drawing thread: clones
@@ -841,13 +881,30 @@ struct SurfaceBuffer {
 impl Buffers {
     /// The surface's buffers for the device of `generation`'s `handle` and
     /// for `target`, in `state`: made when there are none for them (none
-    /// yet, or ones made for another device or target, now dropped).
+    /// yet, or ones made for another device or target, now replaced). When
+    /// replacing already-presented buffers of the same device, the previous
+    /// front buffer is moved into `state.retained_front` so renders that run
+    /// before the new-size frame presents do not flash blank.
     fn ensure(state: &mut State, handle: &Handle, generation: u32, target: Target) {
         if state
             .buffers
             .as_ref()
             .is_none_or(|buffers| !buffers.matches(generation, target))
         {
+            if let Some(old) = state.buffers.take() {
+                if old.generation == generation && old.presented {
+                    let old_target = old.target;
+                    let (buffer, which) = old.into_front();
+                    state.retained_front = Some(RetainedFront {
+                        generation,
+                        target: old_target,
+                        buffer,
+                        which,
+                    });
+                } else if old.generation != generation {
+                    state.retained_front = None;
+                }
+            }
             state.buffers = Some(Buffers::new(&handle.device, generation, target));
         }
     }
@@ -898,6 +955,15 @@ impl Buffers {
             (&self.a, 0)
         } else {
             (&self.b, 1)
+        }
+    }
+
+    /// Consumes the pair and returns the front buffer with its slot index.
+    fn into_front(self) -> (SurfaceBuffer, usize) {
+        if self.front_is_a {
+            (self.a, 0)
+        } else {
+            (self.b, 1)
         }
     }
 
@@ -1449,6 +1515,74 @@ mod tests {
             0.0,
             256,
         );
+    }
+
+    #[test]
+    fn resizing_keeps_the_last_presented_frame_until_the_new_size_presents() {
+        let gpu = Gpu::new();
+        let surface = PixiSurface::new();
+        let (_woken, waker) = spy();
+        let mut renderer = PixiGpuRenderer::new();
+        renderer.prepare(&GpuContext::new(&gpu.device, &gpu.queue).with_waker(waker));
+        renderer.set_prop(SURFACE_ID, Some(&json!(surface.id())));
+
+        let small = Target::new(&gpu, 128, 64);
+        let mut events = Vec::new();
+        render(&mut renderer, &gpu, &small, &mut events);
+
+        // Acquiring a backbuffer before any frame has ever been presented must
+        // not blit the uninitialized front buffer.
+        surface.slot.acquire_backbuffer().expect("first backbuffer");
+        render(&mut renderer, &gpu, &small, &mut events);
+        assert_eq!(surface.presented_frames(), 0);
+        assert_eq!(Target::pixel(&small.read(&gpu), 128, 64, 32), [0, 0, 0, 0]);
+
+        // Present a real frame at 128 × 64.
+        assert!(surface.render_test_frame(0.0));
+        render(&mut renderer, &gpu, &small, &mut events);
+        assert_eq!(surface.presented_frames(), 1);
+        assert_center(Target::pixel(&small.read(&gpu), 128, 64, 32), 0.0, 64);
+
+        // Resize to 256 × 256 and acquire the new backbuffer (as PixiJS does at
+        // the start of a frame, before submit/present). Rendering during that
+        // window must still blit the retained 128 × 64 frame instead of blank.
+        let large = Target::new(&gpu, 256, 256);
+        render(&mut renderer, &gpu, &large, &mut events);
+        surface
+            .slot
+            .acquire_backbuffer()
+            .expect("resized backbuffer");
+        assert_eq!(
+            (surface.presented_width(), surface.presented_height()),
+            (128, 64)
+        );
+        render(&mut renderer, &gpu, &large, &mut events);
+        assert_center(Target::pixel(&large.read(&gpu), 256, 128, 128), 0.0, 256);
+
+        // A second intermediate resize before the first resized frame presents
+        // still retains the last presented 128 × 64 frame.
+        let wider = Target::new(&gpu, 320, 256);
+        render(&mut renderer, &gpu, &wider, &mut events);
+        surface
+            .slot
+            .acquire_backbuffer()
+            .expect("second resized backbuffer");
+        assert_eq!(
+            (surface.presented_width(), surface.presented_height()),
+            (128, 64)
+        );
+        render(&mut renderer, &gpu, &wider, &mut events);
+        assert_center(Target::pixel(&wider.read(&gpu), 320, 160, 128), 0.0, 256);
+
+        // Once the new-size frame actually presents, the retained frame is
+        // replaced by the new size.
+        assert!(surface.render_test_frame(0.25));
+        assert_eq!(
+            (surface.presented_width(), surface.presented_height()),
+            (320, 256)
+        );
+        render(&mut renderer, &gpu, &wider, &mut events);
+        assert_center(Target::pixel(&wider.read(&gpu), 320, 160, 128), 0.25, 256);
     }
 
     #[test]
