@@ -50,11 +50,11 @@ path = "ext/nsh-pixijs/src/lib.rs"
 
 [dependencies]
 # The NSH this nshm builds with. `nsh add` checks it against the running `nsh`.
-nsh-core = { version = "0.11", features = [ "svg" ] }
+nsh-core = { version = "0.12", features = [ "svg" ] }
 # GPU views: `GpuRenderer` (the render thread's side of a surface) and its
-# `wgpu` (30), which `nsh_gpu::wgpu` re-exports. 0.11.0 pins `nsh-core =0.11.0`,
-# which the playground's workspace pins too; the root resolves to the same.
-nsh-gpu = "0.11"
+# `wgpu`, which `nsh_gpu::wgpu` re-exports. The playground's workspace and the
+# root resolve to the same `nsh-core`.
+nsh-gpu = "0.12"
 # The `ready` event's JSON, and the WebGPU descriptors TS passes `WgpuDevice`.
 serde = { version = "1", features = [ "derive" ] }
 serde_json = "1"

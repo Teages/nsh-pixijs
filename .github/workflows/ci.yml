@@ -36,7 +36,7 @@ jobs:
           shared-key: rust
       - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
         with:
-          version: '0.11'
+          version: '0.12'
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test -- --test-threads=1
@@ -73,7 +73,7 @@ jobs:
       - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
         id: nsh
         with:
-          version: '0.11'
+          version: '0.12'
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
@@ -137,7 +137,7 @@ jobs:
       - uses: native-shell/setup-nsh@1c198b17b9d7af36855917cf8c1934652c70e54c # v1
         id: nsh
         with:
-          version: '0.11'
+          version: '0.12'
       # `nsh check playground` runs `cargo check` into root `target/` and sets
       # `CARGO_TARGET_DIR=playground/target` for the generated describe & test
       # workspaces in `playground/.nsh/rust*`.

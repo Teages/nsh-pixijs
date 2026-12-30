@@ -1,6 +1,6 @@
 # nsh-pixijs
 
-PixiJS v8 integration for [Native Shell (NSH)](https://nsh.dev), running on NSH GPU surfaces natively and `<canvas>` in the browser. Requires NSH `>= 0.11` and PixiJS `^8.24.0`.
+PixiJS v8 integration for [Native Shell (NSH)](https://nsh.dev), running on NSH GPU surfaces natively and `<canvas>` in the browser. Requires NSH `>= 0.12` and PixiJS `^8.24.0`.
 
 ## Install
 
