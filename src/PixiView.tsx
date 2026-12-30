@@ -104,8 +104,28 @@ const NO_BOX: Box = { width: 0, height: 0 }
 function targetOf(box: Box, ready: PixiSurfaceReady | undefined, native: boolean): Target | undefined {
   if (box.width < 1 || box.height < 1)
     return undefined
-  if (native && ready === undefined)
-    return undefined
+  if (native) {
+    if (ready === undefined)
+      return undefined
+    const scale = ready.scale > 0
+      ? ready.scale
+      : 1
+    // Derive logical dimensions from the GPU surface's exact pixel target so
+    // PixiJS's MSAA render target never mismatches the surface backbuffer size.
+    const width = ready.width > 0
+      ? ready.width / scale
+      : box.width
+    const height = ready.height > 0
+      ? ready.height / scale
+      : box.height
+    if (width < 1 || height < 1)
+      return undefined
+    return {
+      width,
+      height,
+      ready: { ...ready, scale },
+    }
+  }
   return { ...box, ready: ready ?? {
     width: 0,
     height: 0,
@@ -194,13 +214,15 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
   })
 
   /** Runs the application's renders on its ticker, behind the device check (native) and an error report. */
-  function renderLoop(application: TApp, check: () => void, pixi: PixiModule<TApp>) {
+  function renderLoop(application: TApp, check: () => boolean, pixi: PixiModule<TApp>): () => void {
     let stoppedOnError = false
-    application.ticker?.remove(application.render, application)
-    application.ticker?.add(() => {
-      check()
-      if (stoppedOnError)
+    let rendering = false
+    const renderFrame = () => {
+      if (rendering || stoppedOnError)
         return
+      if (!check())
+        return
+      rendering = true
       try {
         application.render()
       }
@@ -209,7 +231,13 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
         application.ticker?.stop()
         report(error)
       }
-    }, undefined, pixi.UPDATE_PRIORITY?.LOW ?? -25)
+      finally {
+        rendering = false
+      }
+    }
+    application.ticker?.remove(application.render, application)
+    application.ticker?.add(renderFrame, undefined, pixi.UPDATE_PRIORITY?.LOW ?? -25)
+    return renderFrame
   }
 
   /**
@@ -223,7 +251,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
    * installed `navigator.gpu` (a probe, an app's own check at startup)
    * cached `false` for good. On native there is WebGPU and nothing else.
    */
-  async function bringUp(application: TApp, options: Partial<PixiApplicationOptions>, check: () => void, inBrowser: boolean, pixi: PixiModule<TApp>): Promise<(() => void) | undefined> {
+  async function bringUp(application: TApp, options: Partial<PixiApplicationOptions>, check: () => boolean, inBrowser: boolean, pixi: PixiModule<TApp>): Promise<{ cleanup?: () => void, renderFrame: () => void }> {
     if (inBrowser) {
       await application.init(options)
     }
@@ -239,11 +267,14 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
       for (const plugin of pixi.Application._plugins ?? [])
         plugin.init.call(application, options)
     }
-    renderLoop(application, check, pixi)
+    const renderFrame = renderLoop(application, check, pixi)
     const result = await props.onReady?.(application)
-    return typeof result === 'function'
-      ? result
-      : undefined
+    return {
+      cleanup: typeof result === 'function'
+        ? result
+        : undefined,
+      renderFrame,
+    }
   }
 
   /** Starts the application's ticker (`Application.start()`, absent from the structural contract). */
@@ -273,8 +304,10 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
   function startNative(target: Target): Session {
     let finished = false
     let initialized = false
+    let autoRender = true
     let instance: TApp | undefined
     let userCleanup: (() => void) | undefined
+    let renderNow: (() => void) | undefined
     let device: GpuDevice | undefined
     let size = { width: target.width, height: target.height, scale: target.ready.scale }
     const host: HostGpuDevice = nshGpuBackend.createDevice(surface!)
@@ -288,6 +321,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
       }
       finally {
         instance = undefined
+        renderNow = undefined
         device?.destroy()
         canvas.bindDevice(undefined)
       }
@@ -329,15 +363,37 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
         } as Partial<PixiApplicationOptions>
         // The ticker does not start on its own: the render loop goes on it first (with the device check).
         const starting = options.autoStart
+        autoRender = starting !== false
         options.autoStart = false
         const application = new pixi.Application()
         instance = application
-        const cleanupFn = await bringUp(application, options, () => {
-          if (host.isCurrent)
-            return
-          // NSH opened a device again: what was made with the old one is no longer usable, and the application is made again.
-          console.warn('[nsh-pixijs] the surface\'s device was reopened: the PixiJS application is made again')
-          restarts.set(restarts() + 1)
+        const { cleanup: cleanupFn, renderFrame } = await bringUp(application, options, () => {
+          if (!host.isCurrent) {
+            // NSH opened a device again: what was made with the old one is no longer usable, and the application is made again.
+            console.warn('[nsh-pixijs] the surface\'s device was reopened: the PixiJS application is made again')
+            restarts.set(restarts() + 1)
+            return false
+          }
+          // Synchronize against the live Rust surface target right before rendering
+          // so MSAA render targets stay pixel-exact even before the async `ready`
+          // event arrives on JS.
+          const sw = surface!.width
+          const sh = surface!.height
+          if (sw > 0 && sh > 0) {
+            const sc = surface!.scale > 0
+              ? surface!.scale
+              : (size.scale > 0
+                  ? size.scale
+                  : 1)
+            if (canvas.width !== sw || canvas.height !== sh || size.scale !== sc) {
+              const nextWidth = sw / sc
+              const nextHeight = sh / sc
+              size = { width: nextWidth, height: nextHeight, scale: sc }
+              canvas.resolution = sc
+              application.renderer.resize(nextWidth, nextHeight, sc)
+            }
+          }
+          return true
         }, false, pixi)
         if (finished) {
           cleanupFn?.()
@@ -350,13 +406,14 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
           return
         }
         initialized = true
+        renderNow = renderFrame
         if (size.width !== target.width || size.height !== target.height || size.scale !== target.ready.scale) {
           canvas.resolution = size.scale
           application.renderer.resize(size.width, size.height, size.scale)
         }
         userCleanup = cleanupFn
         app.set(application)
-        if (starting !== false)
+        if (autoRender)
           startApplication(application)
       }
       catch (error) {
@@ -370,9 +427,17 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
     return {
       format: target.ready.format,
       resize: (width, height, scale) => {
-        size = { width, height, scale }
-        canvas.resolution = scale
-        instance?.renderer?.resize(width, height, scale)
+        const nextScale = scale > 0
+          ? scale
+          : 1
+        const same = size.width === width && size.height === height && size.scale === nextScale
+        size = { width, height, scale: nextScale }
+        if (instance === undefined || same)
+          return
+        canvas.resolution = nextScale
+        instance.renderer?.resize(width, height, nextScale)
+        if (autoRender && initialized && !finished)
+          renderNow?.()
       },
       destroy: finish,
     }
@@ -382,8 +447,10 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
   function startWeb(target: Target): Session {
     let finished = false
     let initialized = false
+    let autoRender = true
     let instance: TApp | undefined
     let userCleanup: (() => void) | undefined
+    let renderNow: (() => void) | undefined
     let size = { width: target.width, height: target.height }
     const element = document.createElement('canvas')
     const container = props.webContainer === false
@@ -399,6 +466,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
       }
       finally {
         instance = undefined
+        renderNow = undefined
         element.parentNode?.removeChild(element)
       }
     }
@@ -408,8 +476,8 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
       if (container === undefined)
         return
       element.style.position = 'fixed'
-      element.style.width = `${target.width}px`
-      element.style.height = `${target.height}px`
+      element.style.width = `${size.width}px`
+      element.style.height = `${size.height}px`
       frame?.measure().then((measured) => {
         if (finished || measured === null)
           return
@@ -437,10 +505,11 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
           resizeTo: undefined,
         } as Partial<PixiApplicationOptions>
         const starting = options.autoStart
+        autoRender = starting !== false
         options.autoStart = false
         const application = new pixi.Application()
         instance = application
-        const cleanupFn = await bringUp(application, options, () => {}, true, pixi)
+        const { cleanup: cleanupFn, renderFrame } = await bringUp(application, options, () => true, true, pixi)
         if (finished) {
           cleanupFn?.()
           try {
@@ -452,6 +521,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
           return
         }
         initialized = true
+        renderNow = renderFrame
         if (size.width !== target.width || size.height !== target.height) {
           element.style.width = `${size.width}px`
           element.style.height = `${size.height}px`
@@ -459,7 +529,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
         }
         userCleanup = cleanupFn
         app.set(application)
-        if (starting !== false)
+        if (autoRender)
           startApplication(application)
       }
       catch (error) {
@@ -473,10 +543,14 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
     return {
       format: '',
       resize: (width, height) => {
+        const same = size.width === width && size.height === height
         size = { width, height }
-        element.style.width = `${width}px`
-        element.style.height = `${height}px`
-        instance?.renderer?.resize(width, height)
+        place()
+        if (instance === undefined || same)
+          return
+        instance.renderer?.resize(width, height)
+        if (autoRender && initialized && !finished)
+          renderNow?.()
       },
       destroy: finish,
     }
