@@ -1,6 +1,6 @@
 {
   "name": "nsh-pixijs",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "nsh": ">=0.12",
   "exports": {
     "nsh-pixijs": "src/index.tsx"
