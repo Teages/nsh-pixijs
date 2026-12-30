@@ -4,8 +4,8 @@ Development guide for `nsh-pixijs` — a mixed Rust + TSX [nshm](https://nsh.dev
 
 ## Layout
 
-- `Cargo.toml` — Rust package manifest. `[package]` `name` and `version` match `nsh.json` (`name = "nsh-pixijs"`); `[lib] path = "ext/nsh-pixijs/src/lib.rs"`; `nsh-core` and `nsh-gpu` pin the NSH `0.11` line. Its `exclude` list keeps dev-only files out of `cargo package` while shipping `Cargo.toml`, `nsh.json`, `LICENSE`, `README.md`, `ext/`, `src/`, and `nsh-api/`.
-- `nsh.json` — nshm manifest (`name`, `version`, `nsh: ">=0.11"`, `exports: { "nsh-pixijs": "src/index.tsx" }`). Apps install it with `nsh add github:Teages/nsh-pixijs` (the `git archive` of a tag).
+- `Cargo.toml` — Rust package manifest. `[package]` `name` and `version` match `nsh.json` (`name = "nsh-pixijs"`); `[lib] path = "ext/nsh-pixijs/src/lib.rs"`; `nsh-core` and `nsh-gpu` pin the NSH `0.12` line. Its `exclude` list keeps dev-only files out of `cargo package` while shipping `Cargo.toml`, `nsh.json`, `LICENSE`, `README.md`, `ext/`, `src/`, and `nsh-api/`.
+- `nsh.json` — nshm manifest (`name`, `version`, `nsh: ">=0.12"`, `exports: { "nsh-pixijs": "src/index.tsx" }`). Apps install it with `nsh add github:Teages/nsh-pixijs` (the `git archive` of a tag).
 - `nsh-api/` — generated Rust API compatibility record (`types/nsh-pixijs/native.d.ts`, `since.txt`) written by `nsh compat record`. Never hand-edit. It is committed, shipped in the crate/archive, and checked by `nsh compat check`.
 - `ext/nsh-pixijs/src/` — Rust native module `nsh-pixijs/native`:
   - `lib.rs` — module wiring and `#[native_module("nsh-pixijs/native")]` registrations (`PixiSurface`, `WgpuDevice`, `NativeImageBitmap`, `NativeCanvas2D`, `NativeCanvasPattern`, `nsh-pixijs/surface` GPU renderer)

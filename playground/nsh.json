@@ -2,6 +2,7 @@
   "name": "nsh-pixijs-playground",
   "id": "com.example.nshpixijsplayground",
   "version": "1.0.0",
+  "nsh": ">=0.12",
   "build": 1,
   "dependencies": {
     "nsh-pixijs": {
