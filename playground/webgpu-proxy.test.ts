@@ -1130,3 +1130,64 @@ test('pushErrorScope/popErrorScope map host errors to WebGPU error types', async
   expect(() => device.pushErrorScope('bogus' as GPUErrorFilter)).toThrow(/filter/)
   await expect(device.popErrorScope()).rejects.toThrow(/no error scope/)
 })
+
+test('mid-frame surface resize mismatch skips encoding and presenting until retried at the new size', () => {
+  const { device, host, state, backendState } = setup()
+  const canvas = { width: 64, height: 64 } as HTMLCanvasElement
+  const context = device.canvasContext(canvas)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+
+  // Surface resized to 80×64 mid-frame while the renderer's canvas/MSAA is still 64×64.
+  state.acquired = {
+    textureId: 200,
+    width: 80,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture = context.getCurrentTexture()
+  const view = texture.createView()
+
+  // A non-surface upload command still encodes and submits normally.
+  const uploadEncoder = device.createCommandEncoder()
+  const upload = uploadEncoder.finish()
+
+  // The surface-touching render pass is skipped instead of reaching wgpu or presenting blank.
+  const frameEncoder = device.createCommandEncoder()
+  const pass = frameEncoder.beginRenderPass({
+    colorAttachments: [
+      { view, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  pass.end()
+  const frame = frameEncoder.finish()
+  expect(state.commandBufferIds).toHaveLength(1)
+
+  device.queue.submit([upload, frame])
+  expect(state.submits).toEqual([
+    {
+      ids: [state.commandBufferIds[0]!],
+      presentAfter: false,
+    },
+  ])
+  expect(backendState.presentCalls).toHaveLength(0)
+  expect(device.takeSurfaceSizeMismatch()).toBe(true)
+  expect(device.takeSurfaceSizeMismatch()).toBe(false)
+
+  // After PixiView resizes the canvas to 80×64, the retry acquires, encodes, submits and presents.
+  canvas.width = 80
+  canvas.height = 64
+  const retryView = context.getCurrentTexture().createView()
+  const retryEncoder = device.createCommandEncoder()
+  const retryPass = retryEncoder.beginRenderPass({
+    colorAttachments: [
+      { view: retryView, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  retryPass.end()
+  const retryFrame = retryEncoder.finish()
+  expect(state.commandBufferIds).toHaveLength(2)
+
+  device.queue.submit([retryFrame])
+  expect(backendState.presentCalls).toEqual([host])
+  expect(device.takeSurfaceSizeMismatch()).toBe(false)
+})

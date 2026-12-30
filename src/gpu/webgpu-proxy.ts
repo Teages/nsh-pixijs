@@ -359,7 +359,13 @@ export class GpuRenderBundle implements globalThis.GPURenderBundle {
 export class GpuCommandBuffer implements globalThis.GPUCommandBuffer {
   label: string | null
   submitted = false
-  constructor(readonly id: number, readonly touchesSurface: boolean, label?: string | null) {
+  constructor(
+    readonly id: number,
+    readonly touchesSurface: boolean,
+    label?: string | null,
+    /** Set when the surface resized mid-frame before `getCurrentTexture()`, so encoding & presenting are skipped. */
+    readonly skippedOnResize = false,
+  ) {
     identified(this, id, 'command-buffer')
     this.label = label ?? null
   }
@@ -778,8 +784,16 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
       throw new GpuError('GPUCommandEncoder.finish: a pass of the encoder is not ended')
     }
     this.finished = true
+    const touchesSurface = this.copiedIntoSurface || this.device.touchesSurface(this.ops)
+    if (touchesSurface && this.device.hasSurfaceSizeMismatch()) {
+      // The surface resized mid-frame between renderer.resize() and
+      // getCurrentTexture(): skip encoding this mismatched pass into wgpu so
+      // no MSAA/resolveTarget validation error fires and the retained frame
+      // stays shown until PixiView retries at the new size.
+      return new GpuCommandBuffer(0, true, descriptor?.label ?? this.label, true)
+    }
     const id = onHost(() => this.device.host.finishCommandEncoder(JSON.stringify(this.ops)))
-    return new GpuCommandBuffer(id, this.copiedIntoSurface || this.device.touchesSurface(this.ops), descriptor?.label ?? this.label)
+    return new GpuCommandBuffer(id, touchesSurface, descriptor?.label ?? this.label)
   }
 
   insertDebugMarker(): void {}
@@ -820,6 +834,7 @@ export class GpuQueue implements globalThis.GPUQueue {
   submit(commandBuffers: Iterable<GPUCommandBuffer>): void {
     const ids: number[] = []
     let present = false
+    let skippedSurface = false
     for (const buffer of commandBuffers) {
       const id = json.idOf(buffer, 'queue.submit.commandBuffers')
       if (!(buffer instanceof GpuCommandBuffer)) {
@@ -829,11 +844,21 @@ export class GpuQueue implements globalThis.GPUQueue {
         throw new GpuError(`queue.submit: command buffer ${id} was submitted already`)
       }
       buffer.submitted = true
+      if (buffer.skippedOnResize) {
+        skippedSurface = true
+        continue
+      }
       ids.push(id)
       present ||= buffer.touchesSurface
     }
+    if (ids.length > 0)
+      onHost(() => this.device.host.submit(ids, false))
+    if (skippedSurface) {
+      this.device.takeSurfaceDirty()
+      this.device.presented()
+      return
+    }
     present &&= this.device.takeSurfaceDirty()
-    onHost(() => this.device.host.submit(ids, false))
     if (present) {
       if (!onHost(() => this.backend.present(this.device.host))) {
         throw new GpuError('queue.submit: nothing to present: the canvas acquired no texture')
@@ -1033,6 +1058,12 @@ export class GpuCanvasContext implements globalThis.GPUCanvasContext {
     if (this.texture !== undefined)
       return this.texture
     const acquired = JSON.parse(onHost(() => this.hostRef().acquireSurfaceTexture())) as { textureId: number, width: number, height: number, format: GPUTextureFormat }
+    const canvas = this.canvas as { width?: number, height?: number }
+    const expectedWidth = Number(canvas.width)
+    const expectedHeight = Number(canvas.height)
+    const sizeMismatch = expectedWidth > 0
+      && expectedHeight > 0
+      && (acquired.width !== expectedWidth || acquired.height !== expectedHeight)
     const texture = new GpuTexture(acquired.textureId, this.deviceRef, {
       width: acquired.width,
       height: acquired.height,
@@ -1040,7 +1071,7 @@ export class GpuCanvasContext implements globalThis.GPUCanvasContext {
       usage: 0x1F,
       label: 'nsh-pixijs surface',
     }, true)
-    this.deviceRef.surfaceAcquired(acquired.textureId)
+    this.deviceRef.surfaceAcquired(acquired.textureId, sizeMismatch)
     this.texture = texture
     return texture
   }
@@ -1130,6 +1161,7 @@ export class GpuDevice implements globalThis.GPUDevice {
   private surfaceTexture: number | undefined
   private readonly surfaceViews = new Set<number>()
   private surfaceDirty = false
+  private surfaceSizeMismatch = false
 
   constructor(
     host: HostGpuDevice,
@@ -1311,7 +1343,7 @@ export class GpuDevice implements globalThis.GPUDevice {
   // --- The surface ------------------------------------------------------------------------------
 
   /** The canvas acquired back buffer `textureId`: the one to present with the next frame drawn into it. */
-  surfaceAcquired(textureId: number): void {
+  surfaceAcquired(textureId: number, sizeMismatch = false): void {
     if (textureId !== this.surfaceTexture) {
       const retired = [...this.surfaceViews]
       this.surfaceViews.clear()
@@ -1320,6 +1352,23 @@ export class GpuDevice implements globalThis.GPUDevice {
       this.surfaceTexture = textureId
     }
     this.surfaceDirty = true
+    this.surfaceSizeMismatch = sizeMismatch
+  }
+
+  /** Whether the surface back buffer acquired for the current frame disagreed with the canvas's pixel dimensions. */
+  hasSurfaceSizeMismatch(): boolean {
+    return this.surfaceSizeMismatch
+  }
+
+  /** Consumes any mid-frame surface size mismatch and resets the acquired frame state so the caller can re-sync and retry. */
+  takeSurfaceSizeMismatch(): boolean {
+    const mismatched = this.surfaceSizeMismatch
+    this.surfaceSizeMismatch = false
+    if (mismatched) {
+      this.surfaceDirty = false
+      this.presented()
+    }
+    return mismatched
   }
 
   /** A view of the surface's back buffer, which a pass may draw into. */
