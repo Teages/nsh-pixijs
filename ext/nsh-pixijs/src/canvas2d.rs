@@ -206,6 +206,55 @@ type GlyphBoxKey = (cosmic_text::fontdb::ID, u16, u16, bool);
 static GLYPH_BOXES: LazyLock<Mutex<HashMap<GlyphBoxKey, Option<GlyphBox>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// A font resolved for shaping: the selected face and its font box metrics
+/// in pixels, cached by the canonical CSS font string so repeated measures
+/// of the same font (as kerning pair measurement does) do not scan the font
+/// database or look up the face again.
+struct ResolvedFont {
+    selected: Option<SelectedFace>,
+    ascent: f32,
+    descent: f32,
+}
+
+/// Resolved fonts by canonical CSS font string; cleared when a font is
+/// registered.
+static RESOLVED_FONTS: LazyLock<Mutex<HashMap<String, Arc<ResolvedFont>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// At most this many resolved fonts are kept before the cache is cleared.
+const RESOLVED_FONTS_LIMIT: usize = 256;
+
+/// What a measured text is cached by: the canvas state that affects its
+/// metrics and the text itself.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MeasureKey {
+    font: String,
+    letter_spacing: u32,
+    baseline: TextBaseline,
+    align: TextAlign,
+    text: String,
+}
+
+/// Measured text metrics by canvas text state; cleared when a font is
+/// registered. Kerning pair measurement asks for the same pair twice in a
+/// row, and larger text layouts ask for the same strings repeatedly.
+static MEASURE_CACHE: LazyLock<Mutex<HashMap<MeasureKey, TextMetrics>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// At most this many measured strings are kept before the cache is cleared.
+const MEASURE_CACHE_LIMIT: usize = 32768;
+
+/// Drops cached font resolutions and measurements after the font database
+/// or a font family/alias changes.
+fn clear_font_caches() {
+    if let Ok(mut cache) = RESOLVED_FONTS.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = MEASURE_CACHE.lock() {
+        cache.clear();
+    }
+}
+
 /// The lean of a synthesized italic: 14 degrees.
 const TAN_14: f32 = 0.249_328;
 
@@ -648,7 +697,7 @@ fn select_face(font_system: &mut FontSystem, font: &FontSpec) -> Option<Selected
 // --- The drawing state -----------------------------------------------------------------------
 
 /// `textBaseline`: where the `y` of a text sits.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum TextBaseline {
     #[default]
     Alphabetic,
@@ -702,7 +751,7 @@ impl TextBaseline {
 
 /// `textAlign`: where the `x` of a text sits (left to right text, as
 /// PixiJS sets no direction).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum TextAlign {
     #[default]
     Start,
@@ -1428,6 +1477,34 @@ fn is_combining(c: char) -> bool {
     )
 }
 
+/// Resolves `font` to its selected face and font box metrics, cached by its
+/// canonical CSS string so repeated measurements of the same font do not
+/// rescan the font database.
+fn resolve_font(font_system: &mut FontSystem, font: &FontSpec) -> Arc<ResolvedFont> {
+    let key = font.to_css();
+    if let Ok(cache) = RESOLVED_FONTS.lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return hit.clone();
+    }
+    let selected = select_face(font_system, font);
+    let face_id = selected.as_ref().map(|face| face.id);
+    let weight = selected.as_ref().map_or(font.weight, |face| face.weight);
+    let (ascent, descent) = font_box(font_system, face_id, weight, font);
+    let resolved = Arc::new(ResolvedFont {
+        selected,
+        ascent,
+        descent,
+    });
+    if let Ok(mut cache) = RESOLVED_FONTS.lock() {
+        if cache.len() >= RESOLVED_FONTS_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key, resolved.clone());
+    }
+    resolved
+}
+
 /// Shapes `text` (one line) in `font`, tracking it by `letter_spacing`
 /// pixels after every glyph. With `small-caps`, lowercase letters are
 /// shaped as their uppercase at 0.7 of the size, rounded to whole pixels as
@@ -1438,13 +1515,13 @@ fn shape_text(
     font: &FontSpec,
     letter_spacing: f32,
 ) -> Shaped {
-    let selected = select_face(font_system, font);
-    let family_owned = match &selected {
+    let resolved = resolve_font(font_system, font);
+    let selected = resolved.selected.as_ref();
+    let family_owned = match selected {
         Some(face) => FamilyOwned::new(Family::Name(&face.family)),
         None => FamilyOwned::new(Family::SansSerif),
     };
-    let weight = selected.as_ref().map_or(font.weight, |face| face.weight);
-    let face_id = selected.as_ref().map(|face| face.id);
+    let weight = selected.map_or(font.weight, |face| face.weight);
     let family = family_owned.as_family();
 
     let line = if font.small_caps {
@@ -1508,8 +1585,8 @@ fn shape_text(
             letter_spacing,
         )
     };
-    let (ascent, descent) = font_box(font_system, face_id, weight, font);
-    let fake_bold = selected.as_ref().is_some_and(|face| face.fake_bold);
+    let (ascent, descent) = (resolved.ascent, resolved.descent);
+    let fake_bold = selected.is_some_and(|face| face.fake_bold);
     Shaped {
         line,
         ascent,
@@ -1632,9 +1709,6 @@ struct TextRun {
     images: Vec<GlyphImage>,
     /// The bounds of everything drawn, user space.
     bounds: Option<Rect>,
-    /// The ink bounds measured for `measureText`: the glyphs' font bounding
-    /// boxes (as browsers measure text) plus image glyphs, user space.
-    ink: Option<Rect>,
     /// The synthetic-bold stroke width in pixels, zero when the run is not
     /// fake-bold.
     fake_bold_width: f32,
@@ -1651,7 +1725,6 @@ impl TextRun {
             path: Some(PathBuilder::from_rect(rect)),
             images: Vec::new(),
             bounds: Some(rect),
-            ink: Some(rect),
             fake_bold_width: 0.0,
         }
     }
@@ -1660,7 +1733,6 @@ impl TextRun {
     fn path(path: Path) -> Self {
         TextRun {
             bounds: Some(path.bounds()),
-            ink: Some(path.bounds()),
             path: Some(path),
             images: Vec::new(),
             fake_bold_width: 0.0,
@@ -1728,9 +1800,7 @@ fn glyph_em_bounds(
 /// What a laid-out line draws at `origin` under `transform`: every glyph's
 /// outline appended to one path (to fill in one pass), and the glyphs with
 /// no outline (color emoji, bitmap strikes) as images scaled for the
-/// device, a mask colored through `paint`. When `want_ink`, the font-unit
-/// ink bounds of the glyphs are collected too, for measuring.
-#[allow(clippy::too_many_arguments)]
+/// device, a mask colored through `paint`.
 fn build_text_run(
     font_system: &mut FontSystem,
     scale: &mut ScaleContext,
@@ -1738,7 +1808,6 @@ fn build_text_run(
     origin: Point,
     transform: Transform,
     paint: &PaintStyle,
-    want_ink: bool,
     fake_bold_width: f32,
 ) -> TextRun {
     let device = DeviceScale::of(transform);
@@ -1746,7 +1815,6 @@ fn build_text_run(
     let mut builder = PathBuilder::new();
     let mut images = Vec::new();
     let mut bounds = None;
-    let mut ink: Option<Rect> = None;
 
     for glyph in &line.glyphs {
         let pen = Point::from_xy(
@@ -1779,9 +1847,6 @@ fn build_text_run(
                 && let Some(glyph_image) = glyph_image(&image, paint, pen, size / glyph.font_size)
             {
                 include(&mut bounds, glyph_image.bounds());
-                if want_ink {
-                    include(&mut ink, glyph_image.bounds());
-                }
                 images.push(glyph_image);
                 continue;
             }
@@ -1793,28 +1858,6 @@ fn build_text_run(
             if let Some(outline) = scaler.scale_outline(glyph.glyph_id)
                 && append_outline(&mut builder, outline.path(), pen, fake_italic)
             {
-                if want_ink
-                    && let Some(boxes) = glyph_em_bounds(
-                        font_system,
-                        scale,
-                        glyph.font_id,
-                        glyph.font_weight,
-                        glyph.glyph_id,
-                        fake_italic,
-                    )
-                {
-                    let size = glyph.font_size;
-                    let pen_x = origin.x + glyph.x + size * glyph.x_offset;
-                    let pen_y = origin.y + glyph.y - size * glyph.y_offset;
-                    if let Some(rect) = Rect::from_ltrb(
-                        pen_x + boxes[0] * size,
-                        pen_y - boxes[1] * size,
-                        pen_x + boxes[2] * size,
-                        pen_y - boxes[3] * size,
-                    ) {
-                        include(&mut ink, Some(rect));
-                    }
-                }
                 continue;
             }
         }
@@ -1829,9 +1872,6 @@ fn build_text_run(
                 && let Some(glyph_image) = glyph_image(&image, paint, pen, size / glyph.font_size)
             {
                 include(&mut bounds, glyph_image.bounds());
-                if want_ink {
-                    include(&mut ink, glyph_image.bounds());
-                }
                 images.push(glyph_image);
             }
         }
@@ -1850,15 +1890,127 @@ fn build_text_run(
             .unwrap_or(rect)
         };
         bounds = bounds.map(grow);
-        ink = ink.map(grow);
     }
     TextRun {
         path,
         images,
         bounds,
-        ink,
         fake_bold_width,
     }
+}
+
+/// The bounds an image glyph occupies for measurement, from its placement
+/// and size, without converting its pixels: the same box [`GlyphImage`]
+/// reports.
+fn image_measure_bounds(
+    image: &swash::scale::image::Image,
+    pen: Point,
+    scale: f32,
+) -> Option<Rect> {
+    let (width, height) = (image.placement.width, image.placement.height);
+    if width == 0 || height == 0 || matches!(image.content, Content::SubpixelMask) {
+        return None;
+    }
+    Rect::from_xywh(
+        pen.x + image.placement.left as f32 / scale,
+        pen.y - image.placement.top as f32 / scale,
+        width as f32 / scale,
+        height as f32 / scale,
+    )
+}
+
+/// Measures the ink bounds of a laid-out line without building glyph paths
+/// or painting glyph images: outline glyphs use their cached em-box bounds
+/// and image glyphs their rendered placement. This is what `measureText`
+/// needs, and avoids the outline scaling and path building `fillText` does.
+fn measure_run_ink(
+    font_system: &mut FontSystem,
+    scale: &mut ScaleContext,
+    line: &LayoutLine,
+    origin: Point,
+    fake_bold_width: f32,
+) -> Option<Rect> {
+    let mut ink: Option<Rect> = None;
+    for glyph in &line.glyphs {
+        let pen = Point::from_xy(
+            origin.x + glyph.x + glyph.font_size * glyph.x_offset,
+            origin.y + glyph.y - glyph.font_size * glyph.y_offset,
+        );
+        let Some(face) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
+            continue;
+        };
+        let swash = face.as_swash();
+        let (color, bitmaps) = {
+            let scaler = scaler_for(scale, swash, glyph.font_weight, glyph.font_size);
+            (
+                scaler.has_color_outlines() || scaler.has_color_bitmaps(),
+                scaler.has_bitmaps(),
+            )
+        };
+        if color {
+            let size = glyph.font_size.max(1.0);
+            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
+            let image = Render::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+            ])
+            .format(Format::Alpha)
+            .render(&mut image_scaler, glyph.glyph_id);
+            if let Some(image) = image
+                && let Some(rect) = image_measure_bounds(&image, pen, size / glyph.font_size)
+            {
+                include(&mut ink, Some(rect));
+                continue;
+            }
+        }
+        let fake_italic = glyph.cache_key_flags.contains(CacheKeyFlags::FAKE_ITALIC);
+        if let Some(boxes) = glyph_em_bounds(
+            font_system,
+            scale,
+            glyph.font_id,
+            glyph.font_weight,
+            glyph.glyph_id,
+            fake_italic,
+        ) {
+            let size = glyph.font_size;
+            let pen_x = origin.x + glyph.x + size * glyph.x_offset;
+            let pen_y = origin.y + glyph.y - size * glyph.y_offset;
+            if let Some(rect) = Rect::from_ltrb(
+                pen_x + boxes[0] * size,
+                pen_y - boxes[1] * size,
+                pen_x + boxes[2] * size,
+                pen_y - boxes[3] * size,
+            ) {
+                include(&mut ink, Some(rect));
+            }
+            continue;
+        }
+        if bitmaps {
+            let size = glyph.font_size.max(1.0);
+            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
+            let image = Render::new(&[Source::Bitmap(StrikeWith::BestFit)])
+                .format(Format::Alpha)
+                .render(&mut image_scaler, glyph.glyph_id);
+            if let Some(image) = image
+                && let Some(rect) = image_measure_bounds(&image, pen, size / glyph.font_size)
+            {
+                include(&mut ink, Some(rect));
+            }
+        }
+    }
+    if fake_bold_width > 0.0 {
+        let half = fake_bold_width / 2.0;
+        ink = ink.map(|rect| {
+            Rect::from_ltrb(
+                rect.left() - half,
+                rect.top() - half,
+                rect.right() + half,
+                rect.bottom() + half,
+            )
+            .unwrap_or(rect)
+        });
+    }
+    ink
 }
 
 /// A scaler of `font` at `size` pixels, unhinted (the outlines are
@@ -2896,6 +3048,7 @@ impl NativeCanvas2D {
         let data = font_data(bytes)?;
         let mut font_system = font_system();
         let faces = load_font_faces(&mut font_system, data);
+        clear_font_caches();
         (!faces.is_empty())
             .then_some(faces.len() as u32)
             .ok_or_else(|| {
@@ -3064,10 +3217,12 @@ fn register_font_family(
     if !alias.is_empty() && !families.is_empty() {
         font_aliases().insert(alias, families);
     }
+    clear_font_caches();
     Ok(faces.len() as u32)
 }
 
 /// The measurements of a text (see [`NativeCanvas2D::measure_text`]).
+#[derive(Clone, Copy, Debug)]
 struct TextMetrics {
     width: f32,
     ascent: f32,
@@ -3214,36 +3369,51 @@ impl NativeCanvas2D {
     /// `text` measured at the origin (see [`Self::measure_text`]).
     fn measure(&self, text: &str) -> TextMetrics {
         let state = &self.state;
-        let mut font_system = font_system();
-        let mut scale = ScaleContext::new();
-        let shaped = shape_text(&mut font_system, text, &state.font, state.letter_spacing);
-        let shift = state.text_align.shift(shaped.line.w);
-        let run = build_text_run(
-            &mut font_system,
-            &mut scale,
-            &shaped.line,
-            Point::from_xy(shift, 0.0),
-            Transform::identity(),
-            &state.fill,
-            true,
-            shaped.fake_bold_width,
-        );
-        let baseline = state.text_baseline.offset(shaped.ascent, shaped.descent);
-        // The ink sits where it does from the alphabetic baseline; the baseline
-        // line `textBaseline` names is `baseline` below it (negative: above).
-        let ink = run
-            .ink
-            .or(run.bounds)
-            .unwrap_or_else(|| Rect::from_ltrb(0.0, 0.0, 0.0, 0.0).unwrap());
-        TextMetrics {
-            width: shaped.line.w,
-            ascent: -ink.top() - baseline,
-            descent: ink.bottom() + baseline,
-            left: -ink.left(),
-            right: ink.right(),
-            font_ascent: shaped.ascent - baseline,
-            font_descent: shaped.descent + baseline,
+        let key = MeasureKey {
+            font: state.font.to_css(),
+            letter_spacing: state.letter_spacing.to_bits(),
+            baseline: state.text_baseline,
+            align: state.text_align,
+            text: text.to_owned(),
+        };
+        if let Ok(cache) = MEASURE_CACHE.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return *hit;
         }
+        let metrics = {
+            let mut font_system = font_system();
+            let mut scale = ScaleContext::new();
+            let shaped = shape_text(&mut font_system, text, &state.font, state.letter_spacing);
+            let shift = state.text_align.shift(shaped.line.w);
+            let baseline = state.text_baseline.offset(shaped.ascent, shaped.descent);
+            // The ink sits where it does from the alphabetic baseline; the baseline
+            // line `textBaseline` names is `baseline` below it (negative: above).
+            let ink = measure_run_ink(
+                &mut font_system,
+                &mut scale,
+                &shaped.line,
+                Point::from_xy(shift, 0.0),
+                shaped.fake_bold_width,
+            )
+            .unwrap_or_else(|| Rect::from_ltrb(0.0, 0.0, 0.0, 0.0).unwrap());
+            TextMetrics {
+                width: shaped.line.w,
+                ascent: -ink.top() - baseline,
+                descent: ink.bottom() + baseline,
+                left: -ink.left(),
+                right: ink.right(),
+                font_ascent: shaped.ascent - baseline,
+                font_descent: shaped.descent + baseline,
+            }
+        };
+        if let Ok(mut cache) = MEASURE_CACHE.lock() {
+            if cache.len() >= MEASURE_CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(key, metrics);
+        }
+        metrics
     }
 
     /// `text` drawn at `(x, y)`, stroked when `stroke`.
@@ -3288,7 +3458,6 @@ impl NativeCanvas2D {
             Point::from_xy(x as f32 + shift, baseline_y),
             state.transform,
             &paint,
-            false,
             shaped.fake_bold_width,
         );
         if run.is_empty() {
