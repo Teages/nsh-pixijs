@@ -214,17 +214,21 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
   })
 
   /** Runs the application's renders on its ticker, behind the device check (native) and an error report. */
-  function renderLoop(application: TApp, check: () => boolean, pixi: PixiModule<TApp>): () => void {
+  function renderLoop(application: TApp, check: () => boolean, retryOnMismatch: () => boolean, pixi: PixiModule<TApp>): () => void {
     let stoppedOnError = false
     let rendering = false
     const renderFrame = () => {
       if (rendering || stoppedOnError)
         return
-      if (!check())
-        return
       rendering = true
       try {
-        application.render()
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (!check())
+            return
+          application.render()
+          if (!retryOnMismatch())
+            return
+        }
       }
       catch (error) {
         stoppedOnError = true
@@ -251,7 +255,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
    * installed `navigator.gpu` (a probe, an app's own check at startup)
    * cached `false` for good. On native there is WebGPU and nothing else.
    */
-  async function bringUp(application: TApp, options: Partial<PixiApplicationOptions>, check: () => boolean, inBrowser: boolean, pixi: PixiModule<TApp>): Promise<{ cleanup?: () => void, renderFrame: () => void }> {
+  async function bringUp(application: TApp, options: Partial<PixiApplicationOptions>, check: () => boolean, retryOnMismatch: () => boolean, inBrowser: boolean, pixi: PixiModule<TApp>): Promise<{ cleanup?: () => void, renderFrame: () => void }> {
     if (inBrowser) {
       await application.init(options)
     }
@@ -267,7 +271,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
       for (const plugin of pixi.Application._plugins ?? [])
         plugin.init.call(application, options)
     }
-    const renderFrame = renderLoop(application, check, pixi)
+    const renderFrame = renderLoop(application, check, retryOnMismatch, pixi)
     const result = await props.onReady?.(application)
     return {
       cleanup: typeof result === 'function'
@@ -394,7 +398,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
             }
           }
           return true
-        }, false, pixi)
+        }, () => device?.takeSurfaceSizeMismatch() ?? false, false, pixi)
         if (finished) {
           cleanupFn?.()
           try {
@@ -509,7 +513,7 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
         options.autoStart = false
         const application = new pixi.Application()
         instance = application
-        const { cleanup: cleanupFn, renderFrame } = await bringUp(application, options, () => true, true, pixi)
+        const { cleanup: cleanupFn, renderFrame } = await bringUp(application, options, () => true, () => false, true, pixi)
         if (finished) {
           cleanupFn?.()
           try {
