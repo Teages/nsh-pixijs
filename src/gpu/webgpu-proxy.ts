@@ -18,7 +18,9 @@
 
 /// <reference path="./webgpu.d.ts" />
 import type { HostGpuDevice as AnyHostDevice, HostGpuBackend, HostGpuDevice } from './backend'
+import type { FinalizationRegistryFactory, ReclaimKindId } from './finalizer'
 import { BUFFER_USAGE_MASK, TEXTURE_USAGE_MASK } from './constants'
+import { RECLAIM_FLUSH_THRESHOLD, ReclaimKind, ResourceReclaimer } from './finalizer'
 import * as json from './serialize'
 
 const ID = json.ID
@@ -216,9 +218,12 @@ export class GpuTexture implements globalThis.GPUTexture {
     }
     const textureId = json.idOf(this, 'texture')
     const id = onHost(() => this.device.host.createTextureView(textureId, json.textureViewDescriptor(descriptor)))
+    const view = new GpuTextureView(id, this, descriptor)
     if (this.isSurface)
       this.device.noteSurfaceView(id, textureId)
-    return new GpuTextureView(id, this, descriptor)
+    else
+      this.device.trackResource(view, ReclaimKind.TextureView, id)
+    return view
   }
 
   destroy(): void {
@@ -246,83 +251,119 @@ export class GpuTextureView implements globalThis.GPUTextureView {
 /** A sampler. */
 export class GpuSampler implements globalThis.GPUSampler {
   label: string | null
-  constructor(id: number, private readonly host: () => AnyHostDevice, label?: string | null) {
+  private destroyed = false
+  constructor(id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'sampler')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.Sampler, id)
   }
 
   destroy(): void {
-    onHost(() => this.host().destroySampler(json.idOf(this, 'sampler')))
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
+    onHost(() => this.device.host.destroySampler(json.idOf(this, 'sampler')))
   }
 }
 
 /** A shader module of WGSL. */
 export class GpuShaderModule implements globalThis.GPUShaderModule {
   label: string | null
-  constructor(id: number, private readonly host: () => AnyHostDevice, label?: string | null) {
+  private destroyed = false
+  constructor(id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'shader-module')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.ShaderModule, id)
   }
 
   destroy(): void {
-    onHost(() => this.host().destroyShaderModule(json.idOf(this, 'shader-module')))
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
+    onHost(() => this.device.host.destroyShaderModule(json.idOf(this, 'shader-module')))
   }
 }
 
 /** A bind group layout. */
 export class GpuBindGroupLayout implements globalThis.GPUBindGroupLayout {
   label: string | null
-  constructor(id: number, private readonly host: () => AnyHostDevice, label?: string | null) {
+  private destroyed = false
+  constructor(id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'bind-group-layout')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.BindGroupLayout, id)
   }
 
   destroy(): void {
-    onHost(() => this.host().destroyBindGroupLayout(json.idOf(this, 'bind-group-layout')))
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
+    onHost(() => this.device.host.destroyBindGroupLayout(json.idOf(this, 'bind-group-layout')))
   }
 }
 
 /** A pipeline layout. */
 export class GpuPipelineLayout implements globalThis.GPUPipelineLayout {
   label: string | null
-  constructor(id: number, private readonly host: () => AnyHostDevice, label?: string | null) {
+  private destroyed = false
+  constructor(id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'pipeline-layout')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.PipelineLayout, id)
   }
 
   destroy(): void {
-    onHost(() => this.host().destroyPipelineLayout(json.idOf(this, 'pipeline-layout')))
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
+    onHost(() => this.device.host.destroyPipelineLayout(json.idOf(this, 'pipeline-layout')))
   }
 }
 
 /** A bind group. */
 export class GpuBindGroup implements globalThis.GPUBindGroup {
   label: string | null
-  constructor(id: number, private readonly host: () => AnyHostDevice, label?: string | null) {
+  private destroyed = false
+  constructor(id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'bind-group')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.BindGroup, id)
   }
 
   destroy(): void {
-    onHost(() => this.host().destroyBindGroup(json.idOf(this, 'bind-group')))
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
+    onHost(() => this.device.host.destroyBindGroup(json.idOf(this, 'bind-group')))
   }
 }
 
 /** A render pipeline. */
 export class GpuRenderPipeline implements globalThis.GPURenderPipeline {
   label: string | null
+  private destroyed = false
   constructor(readonly id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'render-pipeline')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.RenderPipeline, id)
   }
 
   getBindGroupLayout(index: number): GPUBindGroupLayout {
     wholeNumber(index, 'getBindGroupLayout.index')
     const id = onHost(() => this.device.host.renderPipelineGetBindGroupLayout(this.id, index))
-    return new GpuBindGroupLayout(id, () => this.device.host, `pipeline ${this.id} bind group layout ${index}`)
+    return new GpuBindGroupLayout(id, this.device, `pipeline ${this.id} bind group layout ${index}`)
   }
 
   destroy(): void {
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
     onHost(() => this.device.host.destroyRenderPipeline(this.id))
   }
 }
@@ -330,18 +371,24 @@ export class GpuRenderPipeline implements globalThis.GPURenderPipeline {
 /** A compute pipeline. */
 export class GpuComputePipeline implements globalThis.GPUComputePipeline {
   label: string | null
+  private destroyed = false
   constructor(readonly id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'compute-pipeline')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.ComputePipeline, id)
   }
 
   getBindGroupLayout(index: number): GPUBindGroupLayout {
     wholeNumber(index, 'getBindGroupLayout.index')
     const id = onHost(() => this.device.host.computePipelineGetBindGroupLayout(this.id, index))
-    return new GpuBindGroupLayout(id, () => this.device.host, `pipeline ${this.id} bind group layout ${index}`)
+    return new GpuBindGroupLayout(id, this.device, `pipeline ${this.id} bind group layout ${index}`)
   }
 
   destroy(): void {
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
     onHost(() => this.device.host.destroyComputePipeline(this.id))
   }
 }
@@ -349,12 +396,18 @@ export class GpuComputePipeline implements globalThis.GPUComputePipeline {
 /** A render bundle: recorded passes, replayable with `executeBundles`. */
 export class GpuRenderBundle implements globalThis.GPURenderBundle {
   label: string | null
+  private destroyed = false
   constructor(readonly id: number, private readonly device: GpuDevice, label?: string | null) {
     identified(this, id, 'render-bundle')
     this.label = label ?? null
+    this.device.trackResource(this, ReclaimKind.RenderBundle, id)
   }
 
   destroy(): void {
+    if (this.destroyed)
+      return
+    this.destroyed = true
+    this.device.untrackResource(this)
     onHost(() => this.device.host.destroyRenderBundle(this.id))
   }
 }
@@ -861,9 +914,8 @@ export class GpuQueue implements globalThis.GPUQueue {
     if (skippedSurface) {
       this.device.takeSurfaceDirty()
       this.device.presented()
-      return
     }
-    if (shouldPresent) {
+    else if (shouldPresent) {
       if (ids.length === 0) {
         if (!onHost(() => this.backend.present(this.device.host))) {
           throw new GpuError('queue.submit: nothing to present: the canvas acquired no texture')
@@ -871,6 +923,7 @@ export class GpuQueue implements globalThis.GPUQueue {
       }
       this.device.presented()
     }
+    this.device.flushReclaimedResources()
   }
 
   /**
@@ -1173,6 +1226,7 @@ export class GpuDevice implements globalThis.GPUDevice {
   private readonly surfaceViewIds = new Set<number>()
   private surfaceDirty = false
   private surfaceSizeMismatch = false
+  private readonly reclaimer: ResourceReclaimer
 
   constructor(
     host: HostGpuDevice,
@@ -1183,8 +1237,11 @@ export class GpuDevice implements globalThis.GPUDevice {
     readonly canvasOf: (source: GPUCopyExternalImageSource) => unknown = notACanvas,
     /** Whether destroying this device disposes the shared host; a second `requestDevice()` proxy leaves it for the first. */
     private readonly ownsHost = true,
+    /** Makes the device's finalization registry; injected by tests, `null` for a runtime without one. */
+    registryFactory?: FinalizationRegistryFactory | null,
   ) {
     this.host = host
+    this.reclaimer = new ResourceReclaimer(registryFactory)
     this.label = `nsh-pixijs surface ${host.surfaceId}`
     this.features = new Set<GPUFeatureName>(JSON.parse(host.featuresJson()))
     this.limits = JSON.parse(host.limitsJson())
@@ -1208,9 +1265,41 @@ export class GpuDevice implements globalThis.GPUDevice {
     if (this.destroyed)
       return
     this.destroyed = true
+    // The host drops all its resource tables with the device: queued
+    // reclaims are no longer the device's to dispatch.
+    this.reclaimer.close()
     this.lose({ reason: 'destroyed', message: 'nsh-pixijs: the device was destroyed' })
     if (this.ownsHost)
       onHost(() => this.host.dispose())
+  }
+
+  /**
+   * Schedules `resource` to be reclaimed from the host when garbage
+   * collected, flushing the pending queue eagerly once it grows large.
+   */
+  trackResource(resource: object, kind: ReclaimKindId, id: number): void {
+    this.reclaimer.register(resource, kind, id)
+    if (this.reclaimer.pending >= RECLAIM_FLUSH_THRESHOLD)
+      this.flushReclaimedResources()
+  }
+
+  /** Cancels a resource's scheduled reclamation after its explicit `.destroy()`. */
+  untrackResource(resource: object): void {
+    this.reclaimer.unregister(resource)
+  }
+
+  /**
+   * Dispatches host resources whose wrappers were garbage collected without
+   * an explicit `.destroy()` to the host; called at frame boundaries
+   * (`GpuQueue.submit`) so no FFI runs inside a GC callback. Drops the queue
+   * when the device is destroyed or its host superseded.
+   */
+  flushReclaimedResources(): void {
+    if (this.reclaimer.pending === 0)
+      return
+    this.reclaimer.flush(this.destroyed || !this.isCurrent
+      ? undefined
+      : this.host)
   }
 
   pushErrorScope(filter: GPUErrorFilter): void {
@@ -1275,7 +1364,7 @@ export class GpuDevice implements globalThis.GPUDevice {
   createSampler(descriptor?: GPUSamplerDescriptor): GPUSampler {
     this.live('createSampler')
     const id = onHost(() => this.host.createSampler(json.samplerDescriptor(descriptor)))
-    return new GpuSampler(id, () => this.host, descriptor?.label)
+    return new GpuSampler(id, this, descriptor?.label)
   }
 
   createShaderModule(descriptor: GPUShaderModuleDescriptor): GPUShaderModule {
@@ -1286,25 +1375,25 @@ export class GpuDevice implements globalThis.GPUDevice {
     const id = onHost(() => this.host.createShaderModule(descriptor.code, typeof descriptor.label === 'string'
       ? descriptor.label
       : null))
-    return new GpuShaderModule(id, () => this.host, descriptor.label)
+    return new GpuShaderModule(id, this, descriptor.label)
   }
 
   createBindGroupLayout(descriptor: GPUBindGroupLayoutDescriptor): GPUBindGroupLayout {
     this.live('createBindGroupLayout')
     const id = onHost(() => this.host.createBindGroupLayout(json.bindGroupLayoutDescriptor(descriptor)))
-    return new GpuBindGroupLayout(id, () => this.host, descriptor.label)
+    return new GpuBindGroupLayout(id, this, descriptor.label)
   }
 
   createPipelineLayout(descriptor: GPUPipelineLayoutDescriptor): GPUPipelineLayout {
     this.live('createPipelineLayout')
     const id = onHost(() => this.host.createPipelineLayout(json.pipelineLayoutDescriptor(descriptor)))
-    return new GpuPipelineLayout(id, () => this.host, descriptor.label)
+    return new GpuPipelineLayout(id, this, descriptor.label)
   }
 
   createBindGroup(descriptor: GPUBindGroupDescriptor): GPUBindGroup {
     this.live('createBindGroup')
     const id = onHost(() => this.host.createBindGroup(json.bindGroupDescriptor(descriptor)))
-    return new GpuBindGroup(id, () => this.host, descriptor.label)
+    return new GpuBindGroup(id, this, descriptor.label)
   }
 
   createRenderPipeline(descriptor: GPURenderPipelineDescriptor): GPURenderPipeline {
@@ -1539,11 +1628,11 @@ export interface WebGPUDevice {
  * host has a canvas 2D for) becomes it; a source that is neither is an image
  * to `imageOf`.
  */
-export function createWebGPUDevice(host: HostGpuDevice, backend: HostGpuBackend, imageOf: (source: GPUCopyExternalImageSource) => any = unsupportedImage, canvasOf?: (source: GPUCopyExternalImageSource) => unknown): WebGPUDevice {
-  const device = new GpuDevice(host, backend, imageOf, canvasOf)
+export function createWebGPUDevice(host: HostGpuDevice, backend: HostGpuBackend, imageOf: (source: GPUCopyExternalImageSource) => any = unsupportedImage, canvasOf?: (source: GPUCopyExternalImageSource) => unknown, registryFactory?: FinalizationRegistryFactory | null): WebGPUDevice {
+  const device = new GpuDevice(host, backend, imageOf, canvasOf, true, registryFactory)
   // Each `requestDevice()` has its own lifecycle, as a browser's does, over
   // the one host: destroying a second renderer's device keeps the first's.
-  const adapter = new GpuAdapter(device, () => new GpuDevice(host, backend, imageOf, canvasOf, false))
+  const adapter = new GpuAdapter(device, () => new GpuDevice(host, backend, imageOf, canvasOf, false, registryFactory))
   return {
     device,
     adapter,

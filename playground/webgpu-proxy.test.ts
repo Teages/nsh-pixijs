@@ -1,6 +1,8 @@
 import type { HostGpuBackend, HostGpuDevice } from '../src/gpu/backend'
+import type { FinalizationRegistryFactory, FinalizedResource } from '../src/gpu/finalizer'
 import { expect, test } from 'nsh/test'
 import { GPUBufferUsage, GPUColorWrite, GPUShaderStage, GPUTextureUsage } from '../src/gpu/constants'
+import { RECLAIM_FLUSH_THRESHOLD, ReclaimKind } from '../src/gpu/finalizer'
 import { createWebGPUDevice } from '../src/gpu/webgpu-proxy'
 
 interface WriteRecord {
@@ -16,7 +18,7 @@ interface AcquiredSurface {
   format: GPUTextureFormat
 }
 
-function setup() {
+function setup(registryFactory?: FinalizationRegistryFactory | null) {
   let nextId = 1
   const id = () => nextId++
 
@@ -28,12 +30,22 @@ function setup() {
     textureViewCreates: [] as { id: number, textureId: number, descriptorJson: string | undefined }[],
     destroyedTextures: [] as number[],
     destroyedTextureViews: [] as number[],
+    destroyedSamplers: [] as number[],
+    destroyedShaderModules: [] as number[],
+    destroyedBindGroupLayouts: [] as number[],
+    destroyedPipelineLayouts: [] as number[],
+    destroyedBindGroups: [] as number[],
+    destroyedRenderPipelines: [] as number[],
+    destroyedComputePipelines: [] as number[],
+    destroyedRenderBundles: [] as number[],
     samplerDescs: [] as { id: number, descriptor: unknown }[],
     shaderModules: [] as { id: number, code: string, label: string | null | undefined }[],
     bindGroupLayoutDescs: [] as { id: number, descriptor: unknown }[],
     pipelineLayoutDescs: [] as { id: number, descriptor: unknown }[],
     bindGroupDescs: [] as { id: number, descriptor: unknown }[],
     renderPipelineDescs: [] as { id: number, descriptor: unknown }[],
+    computePipelineIds: [] as number[],
+    renderBundleIds: [] as number[],
     finishBundleCalls: [] as { descriptor: unknown, ops: unknown }[],
     encoderCalls: [] as unknown[],
     commandBufferIds: [] as number[],
@@ -109,13 +121,17 @@ function setup() {
       })
       return samplerId
     },
-    destroySampler: (_id) => {},
+    destroySampler: (samplerId) => {
+      state.destroyedSamplers.push(samplerId)
+    },
     createShaderModule: (code, label) => {
       const moduleId = id()
       state.shaderModules.push({ id: moduleId, code, label })
       return moduleId
     },
-    destroyShaderModule: (_id) => {},
+    destroyShaderModule: (moduleId) => {
+      state.destroyedShaderModules.push(moduleId)
+    },
     createBindGroupLayout: (descJson) => {
       const layoutId = id()
       state.bindGroupLayoutDescs.push({
@@ -140,9 +156,15 @@ function setup() {
       })
       return groupId
     },
-    destroyBindGroup: (_id) => {},
-    destroyBindGroupLayout: (_id) => {},
-    destroyPipelineLayout: (_id) => {},
+    destroyBindGroup: (groupId) => {
+      state.destroyedBindGroups.push(groupId)
+    },
+    destroyBindGroupLayout: (layoutId) => {
+      state.destroyedBindGroupLayouts.push(layoutId)
+    },
+    destroyPipelineLayout: (layoutId) => {
+      state.destroyedPipelineLayouts.push(layoutId)
+    },
     createRenderPipeline: (descJson) => {
       const pipelineId = id()
       state.renderPipelineDescs.push({
@@ -152,18 +174,30 @@ function setup() {
       return pipelineId
     },
     renderPipelineGetBindGroupLayout: (_pipelineId, _index) => id(),
-    createComputePipeline: _descJson => id(),
+    createComputePipeline: (_descJson) => {
+      const pipelineId = id()
+      state.computePipelineIds.push(pipelineId)
+      return pipelineId
+    },
     computePipelineGetBindGroupLayout: (_pipelineId, _index) => id(),
-    destroyRenderPipeline: (_id) => {},
-    destroyComputePipeline: (_id) => {},
+    destroyRenderPipeline: (pipelineId) => {
+      state.destroyedRenderPipelines.push(pipelineId)
+    },
+    destroyComputePipeline: (pipelineId) => {
+      state.destroyedComputePipelines.push(pipelineId)
+    },
     finishRenderBundle: (descJson, opsJson) => {
       state.finishBundleCalls.push({
         descriptor: JSON.parse(descJson),
         ops: JSON.parse(opsJson),
       })
-      return id()
+      const bundleId = id()
+      state.renderBundleIds.push(bundleId)
+      return bundleId
     },
-    destroyRenderBundle: (_id) => {},
+    destroyRenderBundle: (bundleId) => {
+      state.destroyedRenderBundles.push(bundleId)
+    },
     finishCommandEncoder: (opsJson) => {
       state.encoderCalls.push(JSON.parse(opsJson))
       const commandId = id()
@@ -209,7 +243,7 @@ function setup() {
     },
   }
 
-  const { device } = createWebGPUDevice(host, backend)
+  const { device } = createWebGPUDevice(host, backend, undefined, undefined, registryFactory)
   return { device, host, state, backendState }
 }
 
@@ -217,6 +251,89 @@ function expectCleanJson(descriptor: unknown): void {
   const json = JSON.stringify(descriptor)
   expect(json).not.toContain('[object')
   expect(json).not.toContain('undefined')
+}
+
+interface FakeFinalizationRegistry {
+  registrations: Map<object, { held: FinalizedResource, token: object }>
+  factory: FinalizationRegistryFactory
+  collect: (target: object) => void
+}
+
+/** A `FinalizationRegistry` the tests drive by hand: `collect` fires the callback for a wrapper. */
+function fakeFinalizationRegistry(): FakeFinalizationRegistry {
+  const registrations = new Map<object, { held: FinalizedResource, token: object }>()
+  let callback: ((held: FinalizedResource) => void) | undefined
+  const factory: FinalizationRegistryFactory = (notify) => {
+    callback = notify
+    return {
+      register: (target, held, token) => {
+        registrations.set(target, { held, token })
+      },
+      unregister: (token) => {
+        for (const [target, registration] of registrations) {
+          if (registration.token === token) {
+            registrations.delete(target)
+            return
+          }
+        }
+      },
+    }
+  }
+  return {
+    registrations,
+    factory,
+    collect: (target) => {
+      const registration = registrations.get(target)
+      if (registration === undefined)
+        throw new Error('collect: the target is not registered')
+      registrations.delete(target)
+      callback!(registration.held)
+    },
+  }
+}
+
+/** One of each resource reclaimed through the finalizer, plus the ordinary texture they came from. */
+function createReclaimables(device: ReturnType<typeof setup>['device']) {
+  const texture = device.createTexture({
+    size: { width: 4, height: 4 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const view = texture.createView()
+  const sampler = device.createSampler()
+  const shader = device.createShaderModule({ code: '@compute @workgroup_size(1) fn cs() {}' })
+  const bindGroupLayout = device.createBindGroupLayout({ entries: [] })
+  const pipelineLayout = device.createPipelineLayout({
+    bindGroupLayouts: [bindGroupLayout],
+  })
+  const bindGroup = device.createBindGroup({ layout: bindGroupLayout, entries: [] })
+  const renderPipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs' },
+  })
+  const computePipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module: shader, entryPoint: 'cs' },
+  })
+  const renderBundle = device.createRenderBundleEncoder({
+    colorFormats: ['rgba8unorm'],
+  }).finish()
+  return {
+    texture,
+    view,
+    sampler,
+    shader,
+    bindGroupLayout,
+    pipelineLayout,
+    bindGroup,
+    renderPipeline,
+    computePipeline,
+    renderBundle,
+  }
+}
+
+function destroyable(wrapper: object): { destroy: () => void } {
+  return wrapper as { destroy: () => void }
 }
 
 test('queue.writeBuffer counts elements for typed arrays and bytes for ArrayBuffer/DataView, respecting view byteOffset', () => {
@@ -1317,4 +1434,218 @@ test('destroying a surface texture retires its tracked views', () => {
   texture.destroy()
   expect(state.destroyedTextureViews).toEqual([viewId])
   expect(state.destroyedTextures).toEqual([100])
+})
+
+test('garbage-collected non-destroyable resources flush to their host destroy calls on queue.submit', () => {
+  const registry = fakeFinalizationRegistry()
+  const { device, state } = setup(registry.factory)
+  const resources = createReclaimables(device)
+  const wrappers = [
+    resources.view,
+    resources.sampler,
+    resources.shader,
+    resources.bindGroupLayout,
+    resources.pipelineLayout,
+    resources.bindGroup,
+    resources.renderPipeline,
+    resources.computePipeline,
+    resources.renderBundle,
+  ]
+  const expectedIds = [
+    state.textureViewCreates[0]!.id,
+    state.samplerDescs[0]!.id,
+    state.shaderModules[0]!.id,
+    state.bindGroupLayoutDescs[0]!.id,
+    state.pipelineLayoutDescs[0]!.id,
+    state.bindGroupDescs[0]!.id,
+    state.renderPipelineDescs[0]!.id,
+    state.computePipelineIds[0]!,
+    state.renderBundleIds[0]!,
+  ]
+  const expectedKinds = [
+    ReclaimKind.TextureView,
+    ReclaimKind.Sampler,
+    ReclaimKind.ShaderModule,
+    ReclaimKind.BindGroupLayout,
+    ReclaimKind.PipelineLayout,
+    ReclaimKind.BindGroup,
+    ReclaimKind.RenderPipeline,
+    ReclaimKind.ComputePipeline,
+    ReclaimKind.RenderBundle,
+  ]
+  expect(registry.registrations.size).toBe(wrappers.length)
+  expect(registry.registrations.has(resources.texture)).toBe(false)
+  wrappers.forEach((wrapper, index) => {
+    expect(registry.registrations.get(wrapper)?.held).toEqual({
+      kind: expectedKinds[index]!,
+      id: expectedIds[index]!,
+    })
+  })
+
+  for (const wrapper of wrappers)
+    registry.collect(wrapper)
+  // GC callbacks only queue: nothing reaches the host until a frame boundary.
+  expect(state.destroyedTextureViews).toEqual([])
+  expect(state.destroyedSamplers).toEqual([])
+  expect(state.destroyedShaderModules).toEqual([])
+  expect(state.destroyedBindGroupLayouts).toEqual([])
+  expect(state.destroyedPipelineLayouts).toEqual([])
+  expect(state.destroyedBindGroups).toEqual([])
+  expect(state.destroyedRenderPipelines).toEqual([])
+  expect(state.destroyedComputePipelines).toEqual([])
+  expect(state.destroyedRenderBundles).toEqual([])
+
+  device.queue.submit([])
+
+  expect(state.destroyedTextureViews).toEqual([expectedIds[0]!])
+  expect(state.destroyedSamplers).toEqual([expectedIds[1]!])
+  expect(state.destroyedShaderModules).toEqual([expectedIds[2]!])
+  expect(state.destroyedBindGroupLayouts).toEqual([expectedIds[3]!])
+  expect(state.destroyedPipelineLayouts).toEqual([expectedIds[4]!])
+  expect(state.destroyedBindGroups).toEqual([expectedIds[5]!])
+  expect(state.destroyedRenderPipelines).toEqual([expectedIds[6]!])
+  expect(state.destroyedComputePipelines).toEqual([expectedIds[7]!])
+  expect(state.destroyedRenderBundles).toEqual([expectedIds[8]!])
+})
+
+test('explicit destroy unregisters reclaimable resources and is idempotent', () => {
+  const registry = fakeFinalizationRegistry()
+  const { device, state } = setup(registry.factory)
+  const resources = createReclaimables(device)
+  const cases = [
+    { wrapper: resources.sampler, destroyed: state.destroyedSamplers },
+    { wrapper: resources.shader, destroyed: state.destroyedShaderModules },
+    { wrapper: resources.bindGroupLayout, destroyed: state.destroyedBindGroupLayouts },
+    { wrapper: resources.pipelineLayout, destroyed: state.destroyedPipelineLayouts },
+    { wrapper: resources.bindGroup, destroyed: state.destroyedBindGroups },
+    { wrapper: resources.renderPipeline, destroyed: state.destroyedRenderPipelines },
+    { wrapper: resources.computePipeline, destroyed: state.destroyedComputePipelines },
+    { wrapper: resources.renderBundle, destroyed: state.destroyedRenderBundles },
+  ]
+  for (const { wrapper, destroyed } of cases) {
+    const registration = registry.registrations.get(wrapper)
+    expect(registration).toBeDefined()
+    const id = registration!.held.id
+    const handle = destroyable(wrapper)
+    handle.destroy()
+    expect(destroyed).toEqual([id])
+    expect(registry.registrations.has(wrapper)).toBe(false)
+    // A second destroy is a no-op: the host is not told twice.
+    handle.destroy()
+    expect(destroyed).toEqual([id])
+  }
+  // The view has no explicit destroy and stays registered for the finalizer.
+  expect(registry.registrations.has(resources.view)).toBe(true)
+  device.queue.submit([])
+  for (const { destroyed } of cases)
+    expect(destroyed).toHaveLength(1)
+})
+
+test('surface texture views are retired per frame and never registered in the finalizer', () => {
+  const registry = fakeFinalizationRegistry()
+  const { device, state } = setup(registry.factory)
+  const context = device.canvasContext({ width: 64, height: 64 } as HTMLCanvasElement)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+  state.acquired = {
+    textureId: 100,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const surfaceTexture = context.getCurrentTexture()
+  const surfaceView = surfaceTexture.createView()
+  expect(registry.registrations.size).toBe(0)
+  expect(registry.registrations.has(surfaceView)).toBe(false)
+
+  const encoder = device.createCommandEncoder()
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [
+      { view: surfaceView, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  pass.end()
+  device.queue.submit([
+    encoder.finish(),
+  ])
+  const surfaceViewId = state.textureViewCreates[0]!.id
+  expect(state.destroyedTextureViews).toEqual([surfaceViewId])
+
+  // A view of an ordinary texture is reclaimed through the finalizer.
+  const texture = device.createTexture({
+    size: { width: 4, height: 4 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+  })
+  const view = texture.createView()
+  const viewId = state.textureViewCreates[1]!.id
+  expect(registry.registrations.size).toBe(1)
+  expect(registry.registrations.get(view)?.held).toEqual({ kind: ReclaimKind.TextureView, id: viewId })
+  registry.collect(view)
+  expect(state.destroyedTextureViews).toEqual([surfaceViewId])
+  device.queue.submit([])
+  expect(state.destroyedTextureViews).toEqual([surfaceViewId, viewId])
+})
+
+test('device.destroy clears pending reclaims without calling host destroy methods', () => {
+  const registry = fakeFinalizationRegistry()
+  const { device, state } = setup(registry.factory)
+  const sampler = device.createSampler()
+  const shader = device.createShaderModule({ code: '' })
+  const texture = device.createTexture({
+    size: { width: 4, height: 4 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.TEXTURE_BINDING,
+  })
+  const view = texture.createView()
+  const bindGroupLayout = device.createBindGroupLayout({ entries: [] })
+  registry.collect(sampler)
+  registry.collect(shader)
+  registry.collect(view)
+
+  device.destroy()
+  // The device is destroyed before the next submit: the queue is dropped, not dispatched.
+  expect(state.destroyedSamplers).toEqual([])
+  expect(state.destroyedShaderModules).toEqual([])
+  expect(state.destroyedTextureViews).toEqual([])
+  // A finalization callback that fires after destroy is ignored and does not throw.
+  registry.collect(bindGroupLayout)
+  device.queue.submit([])
+  expect(state.destroyedBindGroupLayouts).toEqual([])
+})
+
+test('flushing drops pending reclaims without calling the host when it is not current', () => {
+  const registry = fakeFinalizationRegistry()
+  const { device, host, state } = setup(registry.factory)
+  const sampler = device.createSampler()
+  registry.collect(sampler)
+  ;(host as { isCurrent: boolean }).isCurrent = false
+  device.queue.submit([])
+  expect(state.destroyedSamplers).toEqual([])
+})
+
+test('resource creation flushes the reclaim queue once it reaches the threshold', () => {
+  const registry = fakeFinalizationRegistry()
+  const { device, state } = setup(registry.factory)
+  const samplers = Array.from({ length: RECLAIM_FLUSH_THRESHOLD }, () => device.createSampler())
+  const queuedIds = state.samplerDescs.map(desc => desc.id)
+  for (const sampler of samplers)
+    registry.collect(sampler)
+  expect(state.destroyedSamplers).toEqual([])
+
+  device.createSampler()
+  expect(state.destroyedSamplers).toEqual(queuedIds)
+  expect(state.destroyedSamplers).not.toContain(state.samplerDescs[RECLAIM_FLUSH_THRESHOLD]!.id)
+})
+
+test('reclamation degrades to a no-op without FinalizationRegistry', () => {
+  const { device, state } = setup(null)
+  const resources = createReclaimables(device)
+  const samplerId = state.samplerDescs[0]!.id
+  const sampler = destroyable(resources.sampler)
+  sampler.destroy()
+  sampler.destroy()
+  expect(state.destroyedSamplers).toEqual([samplerId])
+  device.queue.submit([])
+  expect(state.destroyedTextureViews).toEqual([])
+  expect(state.destroyedBindGroups).toEqual([])
 })
