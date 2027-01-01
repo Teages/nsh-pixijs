@@ -226,23 +226,119 @@ const RESOLVED_FONTS_LIMIT: usize = 256;
 
 /// What a measured text is cached by: the canvas state that affects its
 /// metrics and the text itself.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MeasureKey {
-    font: String,
+    font: Arc<str>,
     letter_spacing: u32,
     baseline: TextBaseline,
     align: TextAlign,
     text: String,
 }
 
-/// Measured text metrics by canvas text state; cleared when a font is
-/// registered. Kerning pair measurement asks for the same pair twice in a
-/// row, and larger text layouts ask for the same strings repeatedly.
-static MEASURE_CACHE: LazyLock<Mutex<HashMap<MeasureKey, TextMetrics>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+impl MeasureKey {
+    /// Whether this key is `text` in the canvas text state `(font,
+    /// letter_spacing, baseline, align)`, comparing borrowed strings with no
+    /// allocation.
+    fn matches(
+        &self,
+        font: &str,
+        letter_spacing: u32,
+        baseline: TextBaseline,
+        align: TextAlign,
+        text: &str,
+    ) -> bool {
+        self.letter_spacing == letter_spacing
+            && self.baseline == baseline
+            && self.align == align
+            && &*self.font == font
+            && self.text == text
+    }
+}
 
-/// At most this many measured strings are kept before the cache is cleared.
+/// The hash of a measurement lookup's fields: the same for a stored key and
+/// for the borrowed state and text it is looked up by.
+fn measure_hash(
+    font: &str,
+    letter_spacing: u32,
+    baseline: TextBaseline,
+    align: TextAlign,
+    text: &str,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    font.hash(&mut hasher);
+    letter_spacing.hash(&mut hasher);
+    baseline.hash(&mut hasher);
+    align.hash(&mut hasher);
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Measured text metrics by canvas text state, bucketed by the hash of the
+/// lookup fields so a cache hit compares borrowed strings and allocates
+/// nothing; cleared when a font is registered. Kerning pair measurement asks
+/// for the same pair twice in a row, and larger text layouts ask for the same
+/// strings repeatedly.
+#[derive(Default)]
+struct MeasureCache {
+    buckets: HashMap<u64, Vec<(MeasureKey, TextMetrics)>>,
+    entries: usize,
+}
+
+impl MeasureCache {
+    fn clear(&mut self) {
+        self.buckets.clear();
+        self.entries = 0;
+    }
+
+    fn get(
+        &self,
+        hash: u64,
+        font: &str,
+        letter_spacing: u32,
+        baseline: TextBaseline,
+        align: TextAlign,
+        text: &str,
+    ) -> Option<TextMetrics> {
+        self.buckets
+            .get(&hash)?
+            .iter()
+            .find(|(key, _)| key.matches(font, letter_spacing, baseline, align, text))
+            .map(|(_, metrics)| *metrics)
+    }
+
+    fn insert(&mut self, hash: u64, key: MeasureKey, metrics: TextMetrics) {
+        if self.entries >= MEASURE_CACHE_LIMIT {
+            self.evict_half();
+        }
+        self.buckets.entry(hash).or_default().push((key, metrics));
+        self.entries += 1;
+    }
+
+    /// Keeps half the entries when the limit is hit, instead of dropping every
+    /// measurement at once and cold-starting the next frame.
+    fn evict_half(&mut self) {
+        let mut drop_next = false;
+        let mut removed = 0usize;
+        self.buckets.retain(|_, bucket| {
+            bucket.retain(|_| {
+                let drop = drop_next;
+                drop_next = !drop_next;
+                if drop {
+                    removed += 1;
+                }
+                !drop
+            });
+            !bucket.is_empty()
+        });
+        self.entries -= removed;
+    }
+}
+
+/// At most this many measured strings are kept before half are evicted.
 const MEASURE_CACHE_LIMIT: usize = 32768;
+
+static MEASURE_CACHE: LazyLock<Mutex<MeasureCache>> =
+    LazyLock::new(|| Mutex::new(MeasureCache::default()));
 
 /// Drops cached font resolutions and measurements after the font database
 /// or a font family/alias changes.
@@ -353,18 +449,41 @@ struct FontSpec {
     families: Vec<FontFamily>,
     /// `small-caps`: lowercase letters become smaller capitals.
     small_caps: bool,
+    /// The canonical CSS shorthand, computed once when parsed.
+    css: Arc<str>,
 }
 
 impl FontSpec {
+    /// A spec with its canonical CSS shorthand computed.
+    fn new(
+        style: Style,
+        weight: u16,
+        size: f32,
+        families: Vec<FontFamily>,
+        small_caps: bool,
+    ) -> Self {
+        let style_prefix = match style {
+            Style::Normal => "",
+            Style::Italic => "italic ",
+            Style::Oblique => "oblique ",
+        };
+        let variant = if small_caps { "small-caps " } else { "" };
+        let names: Vec<&str> = families.iter().map(|f| f.css_name()).collect();
+        let list = css_font_families(&names.join(", "));
+        let css: Arc<str> = format!("{style_prefix}{variant}{weight} {size}px {list}").into();
+        FontSpec {
+            style,
+            weight,
+            size,
+            families,
+            small_caps,
+            css,
+        }
+    }
+
     /// The canvas default, `10px sans-serif`.
     fn default() -> Self {
-        FontSpec {
-            style: Style::Normal,
-            weight: 400,
-            size: 10.0,
-            families: vec![FontFamily::System],
-            small_caps: false,
-        }
+        FontSpec::new(Style::Normal, 400, 10.0, vec![FontFamily::System], false)
     }
 
     /// Parses the shorthand (`italic bold 24px "PingFang SC", Arial,
@@ -384,30 +503,27 @@ impl FontSpec {
                     _ => FontFamily::System,
                 })
                 .collect();
-        (!families.is_empty()).then_some(FontSpec {
-            style: if font.italic {
-                Style::Italic
-            } else {
-                Style::Normal
-            },
-            weight: font.weight,
-            size: font.size.0,
+        let style = if font.italic {
+            Style::Italic
+        } else {
+            Style::Normal
+        };
+        let small_caps = font.variant.0 & FontVariant::SMALL_CAPS != 0;
+        if families.is_empty() {
+            return None;
+        }
+        Some(FontSpec::new(
+            style,
+            font.weight,
+            font.size.0,
             families,
-            small_caps: font.variant.0 & FontVariant::SMALL_CAPS != 0,
-        })
+            small_caps,
+        ))
     }
 
-    /// As CSS writes it: `italic 700 24px "PingFang SC", Arial, sans-serif`.
-    fn to_css(&self) -> String {
-        let style = match self.style {
-            Style::Normal => "",
-            Style::Italic => "italic ",
-            Style::Oblique => "oblique ",
-        };
-        let variant = if self.small_caps { "small-caps " } else { "" };
-        let names: Vec<&str> = self.families.iter().map(|f| f.css_name()).collect();
-        let list = css_font_families(&names.join(", "));
-        format!("{style}{variant}{} {}px {list}", self.weight, self.size)
+    /// As CSS writes it: `italic 700 24px "PingFang SC", "Arial", system-ui`.
+    fn to_css(&self) -> &str {
+        &self.css
     }
 }
 
@@ -1483,7 +1599,7 @@ fn is_combining(c: char) -> bool {
 fn resolve_font(font_system: &mut FontSystem, font: &FontSpec) -> Arc<ResolvedFont> {
     let key = font.to_css();
     if let Ok(cache) = RESOLVED_FONTS.lock()
-        && let Some(hit) = cache.get(&key)
+        && let Some(hit) = cache.get(key)
     {
         return hit.clone();
     }
@@ -1500,7 +1616,7 @@ fn resolve_font(font_system: &mut FontSystem, font: &FontSpec) -> Arc<ResolvedFo
         if cache.len() >= RESOLVED_FONTS_LIMIT {
             cache.clear();
         }
-        cache.insert(key, resolved.clone());
+        cache.insert(key.to_owned(), resolved.clone());
     }
     resolved
 }
@@ -2597,7 +2713,7 @@ impl NativeCanvas2D {
     /// `italic 700 24px "PingFang SC", "Arial", system-ui`).
     #[getter]
     pub fn font(&self) -> String {
-        self.state.font.to_css()
+        self.state.font.to_css().to_owned()
     }
 
     /// `textBaseline`: `alphabetic` (the default), `top`, `hanging`,
@@ -2762,6 +2878,46 @@ impl NativeCanvas2D {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
+        if transform.kx == 0.0 && transform.ky == 0.0 {
+            let corner = |x: f32, y: f32| {
+                let mut point = Point::from_xy(x, y);
+                transform.map_point(&mut point);
+                point
+            };
+            let a = corner(rect.left(), rect.top());
+            let b = corner(rect.right(), rect.bottom());
+            let (xa, xb) = (a.x.min(b.x), a.x.max(b.x));
+            let (ya, yb) = (a.y.min(b.y), a.y.max(b.y));
+            if xa.is_finite() && xb.is_finite() && ya.is_finite() && yb.is_finite() {
+                let width = pixmap.width() as f32;
+                let height = pixmap.height() as f32;
+                let x0 = xa.max(0.0);
+                let y0 = ya.max(0.0);
+                let x1 = xb.min(width);
+                let y1 = yb.min(height);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                if x0 <= 0.0 && y0 <= 0.0 && x1 >= width && y1 >= height {
+                    pixmap.fill(Color::TRANSPARENT);
+                    return;
+                }
+                if x0.fract() == 0.0 && y0.fract() == 0.0 && x1.fract() == 0.0 && y1.fract() == 0.0
+                {
+                    let ix0 = x0 as usize * 4;
+                    let ix1 = x1 as usize * 4;
+                    let iy0 = y0 as usize;
+                    let iy1 = y1 as usize;
+                    let row_bytes = pixmap.width() as usize * 4;
+                    let pixels = pixmap.data_mut();
+                    for iy in iy0..iy1 {
+                        let start = iy * row_bytes;
+                        pixels[start + ix0..start + ix1].fill(0);
+                    }
+                    return;
+                }
+            }
+        }
         let path = PathBuilder::from_rect(rect);
         let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height()) else {
             return;
@@ -2953,7 +3109,7 @@ impl NativeCanvas2D {
     /// right from the `textAlign` point to the ink; the font box's from the
     /// baseline line to the font's top and bottom. `width` is the advance,
     /// letter spacing after the last glyph included.
-    pub fn measure_text(&self, text: String) -> String {
+    pub fn measure_text(&mut self, text: String) -> String {
         let text = canvas_text(&text);
         let metrics = self.measure(&text);
         json!({
@@ -2966,6 +3122,26 @@ impl NativeCanvas2D {
             "fontBoundingBoxDescent": f64::from(metrics.font_descent),
         })
         .to_string()
+    }
+
+    /// Measures `text` as `fillText` would draw it, in user space, as the
+    /// seven `TextMetrics` numbers in order: `width`,
+    /// `actualBoundingBoxAscent`, `actualBoundingBoxDescent`,
+    /// `actualBoundingBoxLeft`, `actualBoundingBoxRight`,
+    /// `fontBoundingBoxAscent`, `fontBoundingBoxDescent` (the values
+    /// `measureText` writes as JSON, without the serialization).
+    pub fn measure_text_values(&mut self, text: String) -> Vec<f64> {
+        let text = canvas_text(&text);
+        let metrics = self.measure(&text);
+        vec![
+            f64::from(metrics.width),
+            f64::from(metrics.ascent),
+            f64::from(metrics.descent),
+            f64::from(metrics.left),
+            f64::from(metrics.right),
+            f64::from(metrics.font_ascent),
+            f64::from(metrics.font_descent),
+        ]
     }
 
     /// Fills `text` at `(x, y)` with `fillStyle`: shaped in the font, its
@@ -3037,6 +3213,37 @@ impl NativeCanvas2D {
         for px in pixmap.pixels() {
             let px = px.demultiply();
             out.extend_from_slice(&[px.red(), px.green(), px.blue(), px.alpha()]);
+        }
+        out
+    }
+
+    /// The pixels of the sub-rectangle `(x, y, width, height)` as straight
+    /// (unpremultiplied) RGBA8, rows from the top: what a region-only
+    /// `getImageData` reads. Out-of-bounds pixels are clipped; an empty or
+    /// fully out-of-bounds rectangle is empty.
+    pub fn rgba_rect(&self, x: u32, y: u32, width: u32, height: u32) -> Vec<u8> {
+        let Some(pixmap) = &self.pixmap else {
+            return Vec::new();
+        };
+        let canvas_width = pixmap.width();
+        let canvas_height = pixmap.height();
+        let x0 = x.min(canvas_width) as usize;
+        let y0 = y.min(canvas_height) as usize;
+        let x1 = x.saturating_add(width).min(canvas_width) as usize;
+        let y1 = y.saturating_add(height).min(canvas_height) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return Vec::new();
+        }
+        let row_width = x1 - x0;
+        let mut out = Vec::with_capacity(row_width * (y1 - y0) * 4);
+        let stride = canvas_width as usize;
+        let pixels = pixmap.pixels();
+        for row in y0..y1 {
+            let start = row * stride + x0;
+            for px in &pixels[start..start + row_width] {
+                let px = px.demultiply();
+                out.extend_from_slice(&[px.red(), px.green(), px.blue(), px.alpha()]);
+            }
         }
         out
     }
@@ -3367,23 +3574,20 @@ impl NativeCanvas2D {
     }
 
     /// `text` measured at the origin (see [`Self::measure_text`]).
-    fn measure(&self, text: &str) -> TextMetrics {
-        let state = &self.state;
-        let key = MeasureKey {
-            font: state.font.to_css(),
-            letter_spacing: state.letter_spacing.to_bits(),
-            baseline: state.text_baseline,
-            align: state.text_align,
-            text: text.to_owned(),
-        };
+    fn measure(&mut self, text: &str) -> TextMetrics {
+        let NativeCanvas2D { state, scale, .. } = self;
+        let font_css = state.font.to_css();
+        let letter_spacing = state.letter_spacing.to_bits();
+        let baseline = state.text_baseline;
+        let align = state.text_align;
+        let hash = measure_hash(font_css, letter_spacing, baseline, align, text);
         if let Ok(cache) = MEASURE_CACHE.lock()
-            && let Some(hit) = cache.get(&key)
+            && let Some(hit) = cache.get(hash, font_css, letter_spacing, baseline, align, text)
         {
-            return *hit;
+            return hit;
         }
         let metrics = {
             let mut font_system = font_system();
-            let mut scale = ScaleContext::new();
             let shaped = shape_text(&mut font_system, text, &state.font, state.letter_spacing);
             let shift = state.text_align.shift(shaped.line.w);
             let baseline = state.text_baseline.offset(shaped.ascent, shaped.descent);
@@ -3391,7 +3595,7 @@ impl NativeCanvas2D {
             // line `textBaseline` names is `baseline` below it (negative: above).
             let ink = measure_run_ink(
                 &mut font_system,
-                &mut scale,
+                scale,
                 &shaped.line,
                 Point::from_xy(shift, 0.0),
                 shaped.fake_bold_width,
@@ -3408,10 +3612,17 @@ impl NativeCanvas2D {
             }
         };
         if let Ok(mut cache) = MEASURE_CACHE.lock() {
-            if cache.len() >= MEASURE_CACHE_LIMIT {
-                cache.clear();
-            }
-            cache.insert(key, metrics);
+            cache.insert(
+                hash,
+                MeasureKey {
+                    font: Arc::clone(&state.font.css),
+                    letter_spacing,
+                    baseline,
+                    align,
+                    text: text.to_owned(),
+                },
+                metrics,
+            );
         }
         metrics
     }
@@ -3583,7 +3794,7 @@ mod tests {
     }
 
     /// `text` measured, parsed.
-    fn measured(canvas: &NativeCanvas2D, text: &str) -> Value {
+    fn measured(canvas: &mut NativeCanvas2D, text: &str) -> Value {
         serde_json::from_str(&canvas.measure_text(text.to_owned())).expect("JSON")
     }
 
@@ -3659,12 +3870,14 @@ mod tests {
                 size: 24.0,
                 families: vec![named("PingFang SC"), named("Arial"), FontFamily::System],
                 small_caps: false,
+                css: "italic 700 24px \"PingFang SC\", \"Arial\", system-ui".into(),
             }
         );
         assert_eq!(
             spec.to_css(),
             "italic 700 24px \"PingFang SC\", \"Arial\", system-ui"
         );
+        assert_eq!(FontSpec::parse(spec.to_css()), Some(spec.clone()));
         let spec = FontSpec::parse("600 16px sans-serif").unwrap();
         assert_eq!(
             (spec.style, spec.weight, spec.size),
@@ -3687,6 +3900,7 @@ mod tests {
                 size: 12.0,
                 families: vec![FontFamily::Monospace],
                 small_caps: false,
+                css: "italic 300 12px monospace".into(),
             }
         );
         assert_eq!(FontSpec::parse("bold 1.5rem serif").unwrap().size, 24.0);
@@ -3711,7 +3925,12 @@ mod tests {
                 size: 10.0,
                 families: vec![FontFamily::System],
                 small_caps: false,
+                css: "400 10px system-ui".into(),
             }
+        );
+        assert_eq!(
+            FontSpec::parse(FontSpec::default().to_css()),
+            Some(FontSpec::default())
         );
         for invalid in [
             "",
@@ -3903,8 +4122,8 @@ mod tests {
     fn text_measures_to_its_advance() {
         let families = NativeCanvas2D::font_families();
         let has_arial = families.iter().any(|f| f == "Arial");
-        let canvas = canvas(8, 8, "32px Arial");
-        let hello = measured(&canvas, "Hello");
+        let mut canvas = canvas(8, 8, "32px Arial");
+        let hello = measured(&mut canvas, "Hello");
         assert!(
             metric(&hello, "width") > 40.0,
             "Hello at 32px: {}",
@@ -3918,13 +4137,13 @@ mod tests {
             );
         }
         // Four em: one CJK glyph each, found by script for Arial.
-        let cjk = measured(&canvas, "你好世界");
+        let cjk = measured(&mut canvas, "你好世界");
         assert!(near(metric(&cjk, "width"), 128.0, 6.0), "{}", cjk["width"]);
         assert!(metric(&cjk, "actualBoundingBoxAscent") > 20.0);
         assert!(metric(&cjk, "actualBoundingBoxDescent") > 2.0);
         // Twice the size, twice the width and ink.
-        let small = self::canvas(8, 8, "16px Arial");
-        let half = measured(&small, "Hello");
+        let mut small = self::canvas(8, 8, "16px Arial");
+        let half = measured(&mut small, "Hello");
         assert!(near(
             metric(&hello, "width") / metric(&half, "width"),
             2.0,
@@ -3947,7 +4166,7 @@ mod tests {
             assert!(near(metric(&hello, "fontBoundingBoxDescent"), 6.78, 0.3));
         }
         // Nothing measures to nothing.
-        let empty = measured(&canvas, "");
+        let empty = measured(&mut canvas, "");
         for name in [
             "width",
             "actualBoundingBoxAscent",
@@ -3957,7 +4176,7 @@ mod tests {
         ] {
             assert_eq!(metric(&empty, name), 0.0, "{name}");
         }
-        let spaces = measured(&canvas, "   ");
+        let spaces = measured(&mut canvas, "   ");
         assert!(metric(&spaces, "width") > 10.0, "{spaces}");
         if has_arial {
             assert!(near(metric(&spaces, "width"), 26.7, 1.0));
@@ -3967,7 +4186,7 @@ mod tests {
         let mut scaled = self::canvas(8, 8, "32px Arial");
         scaled.scale(3.0, 0.5);
         scaled.translate(100.0, 100.0);
-        assert_eq!(measured(&scaled, "Hello"), hello);
+        assert_eq!(measured(&mut scaled, "Hello"), hello);
     }
 
     /// PixiJS's metrics string rises and sinks: its ascent and descent are
@@ -3975,7 +4194,7 @@ mod tests {
     #[test]
     fn font_metrics_string_rises_and_sinks() {
         let mut canvas = canvas(8, 8, "32px Arial");
-        let alphabetic = measured(&canvas, "|ÉqÅ");
+        let alphabetic = measured(&mut canvas, "|ÉqÅ");
         let ascent = metric(&alphabetic, "actualBoundingBoxAscent");
         let descent = metric(&alphabetic, "actualBoundingBoxDescent");
         let font_ascent = metric(&alphabetic, "fontBoundingBoxAscent");
@@ -3992,7 +4211,7 @@ mod tests {
         }
 
         canvas.set_text_baseline("top".to_owned());
-        let top = measured(&canvas, "|ÉqÅ");
+        let top = measured(&mut canvas, "|ÉqÅ");
         assert!(metric(&top, "fontBoundingBoxAscent").abs() < 0.01);
         assert!(near(
             metric(&top, "fontBoundingBoxDescent"),
@@ -4011,7 +4230,7 @@ mod tests {
         ));
 
         canvas.set_text_baseline("bottom".to_owned());
-        let bottom = measured(&canvas, "|ÉqÅ");
+        let bottom = measured(&mut canvas, "|ÉqÅ");
         assert!(metric(&bottom, "fontBoundingBoxDescent").abs() < 0.01);
         assert!(near(
             metric(&bottom, "fontBoundingBoxAscent"),
@@ -4025,7 +4244,7 @@ mod tests {
         ));
 
         canvas.set_text_baseline("middle".to_owned());
-        let middle = measured(&canvas, "|ÉqÅ");
+        let middle = measured(&mut canvas, "|ÉqÅ");
         let half = (font_ascent - font_descent) / 2.0;
         assert!(near(
             metric(&middle, "fontBoundingBoxAscent"),
@@ -4039,10 +4258,10 @@ mod tests {
         ));
 
         canvas.set_text_baseline("ideographic".to_owned());
-        assert_eq!(measured(&canvas, "|ÉqÅ"), bottom);
+        assert_eq!(measured(&mut canvas, "|ÉqÅ"), bottom);
         // A canvas without the hanging metric hangs at four fifths of the ascent.
         canvas.set_text_baseline("hanging".to_owned());
-        let hanging = measured(&canvas, "|ÉqÅ");
+        let hanging = measured(&mut canvas, "|ÉqÅ");
         assert!(near(
             metric(&hanging, "actualBoundingBoxAscent"),
             ascent - font_ascent * 0.8,
@@ -4055,9 +4274,9 @@ mod tests {
     #[test]
     fn letter_spacing_widens_the_advance() {
         let mut canvas = canvas(8, 8, "32px Arial");
-        let plain = metric(&measured(&canvas, "Hello"), "width");
+        let plain = metric(&measured(&mut canvas, "Hello"), "width");
         canvas.set_letter_spacing(4.0);
-        let spaced = measured(&canvas, "Hello");
+        let spaced = measured(&mut canvas, "Hello");
         assert!(
             near(metric(&spaced, "width"), plain + 5.0 * 4.0, 0.5),
             "{}",
@@ -4066,7 +4285,7 @@ mod tests {
         // The ink starts where it did: the left of the first glyph is untouched.
         canvas.set_letter_spacing(-2.0);
         assert!(near(
-            metric(&measured(&canvas, "Hello"), "width"),
+            metric(&measured(&mut canvas, "Hello"), "width"),
             plain - 10.0,
             0.5
         ));
@@ -4077,14 +4296,14 @@ mod tests {
     #[test]
     fn alignment_shifts_the_ink_box() {
         let mut canvas = canvas(8, 8, "32px Arial");
-        let left = measured(&canvas, "Hello");
+        let left = measured(&mut canvas, "Hello");
         let (ll, lr) = (
             metric(&left, "actualBoundingBoxLeft"),
             metric(&left, "actualBoundingBoxRight"),
         );
         let width = metric(&left, "width");
         canvas.set_text_align("center".to_owned());
-        let center = measured(&canvas, "Hello");
+        let center = measured(&mut canvas, "Hello");
         assert!(near(
             metric(&center, "actualBoundingBoxLeft"),
             width / 2.0 + ll,
@@ -4096,7 +4315,7 @@ mod tests {
             0.01
         ));
         canvas.set_text_align("right".to_owned());
-        let right = measured(&canvas, "Hello");
+        let right = measured(&mut canvas, "Hello");
         assert!(near(
             metric(&right, "actualBoundingBoxLeft"),
             width + ll,
@@ -4109,20 +4328,188 @@ mod tests {
         ));
         assert_eq!(metric(&right, "width"), width);
         canvas.set_text_align("end".to_owned());
-        assert_eq!(measured(&canvas, "Hello"), right);
+        assert_eq!(measured(&mut canvas, "Hello"), right);
     }
 
     /// What a canvas reads as text: a tab or a newline is a space.
     #[test]
     fn whitespace_is_read_as_spaces() {
-        let canvas = canvas(8, 8, "32px Arial");
+        let mut canvas = canvas(8, 8, "32px Arial");
         assert_eq!(canvas_text("a\tb\nc\rd\u{0c}e"), "a b c d e");
         assert_eq!(canvas_text("a b"), "a b");
         assert_eq!(canvas_text(""), "");
         assert_eq!(canvas_text("\u{00a0}"), "\u{00a0}");
         assert_eq!(
-            measured(&canvas, "a\nb")["width"],
-            measured(&canvas, "a b")["width"]
+            measured(&mut canvas, "a\nb")["width"],
+            measured(&mut canvas, "a b")["width"]
+        );
+    }
+
+    /// `measure_text_values` returns the seven `TextMetrics` numbers in
+    /// JSON order, exactly matching the private metrics and the JSON
+    /// `measure_text` writes; the cache keeps and distinguishes canvas text
+    /// state.
+    #[test]
+    fn measure_text_values_match_json_and_private_metrics() {
+        let names = [
+            "width",
+            "actualBoundingBoxAscent",
+            "actualBoundingBoxDescent",
+            "actualBoundingBoxLeft",
+            "actualBoundingBoxRight",
+            "fontBoundingBoxAscent",
+            "fontBoundingBoxDescent",
+        ];
+        let mut measurer = canvas(8, 8, "32px Arial");
+        for text in ["Hello", "|ÉqÅM", "你好", ""] {
+            let values = measurer.measure_text_values(text.to_owned());
+            assert_eq!(values.len(), 7, "{text:?}");
+            let metrics = measurer.measure(text);
+            let expected = [
+                f64::from(metrics.width),
+                f64::from(metrics.ascent),
+                f64::from(metrics.descent),
+                f64::from(metrics.left),
+                f64::from(metrics.right),
+                f64::from(metrics.font_ascent),
+                f64::from(metrics.font_descent),
+            ];
+            assert_eq!(values, expected, "{text:?}");
+            let json: Value =
+                serde_json::from_str(&measurer.measure_text(text.to_owned())).expect("JSON");
+            for (name, value) in names.iter().zip(&values) {
+                let parsed = json[*name].as_f64().expect("a number");
+                assert!(
+                    (*value - parsed).abs() < 1e-3,
+                    "{text:?} {name}: {value} vs {parsed}"
+                );
+            }
+            assert_eq!(
+                measurer.measure_text_values(text.to_owned()),
+                values,
+                "{text:?} cache hit"
+            );
+        }
+
+        let mut state = canvas(8, 8, "32px Arial");
+        let base = state.measure_text_values("Hello".to_owned());
+
+        state.set_font("64px Arial".to_owned());
+        let bigger = state.measure_text_values("Hello".to_owned());
+        assert_ne!(bigger, base);
+        assert!(
+            bigger[0] > base[0] * 1.8,
+            "64px width {} vs {}",
+            bigger[0],
+            base[0]
+        );
+
+        state.set_text_baseline("top".to_owned());
+        let top = state.measure_text_values("Hello".to_owned());
+        assert_ne!(top, bigger);
+        assert!(top[5].abs() < 0.01, "top font ascent {}", top[5]);
+        assert!(
+            (top[0] - bigger[0]).abs() < 1e-3,
+            "width keeps across baselines"
+        );
+
+        state.set_text_align("center".to_owned());
+        let center = state.measure_text_values("Hello".to_owned());
+        assert_ne!(center, top);
+        assert!(
+            (center[0] - top[0]).abs() < 1e-3,
+            "width keeps across aligns"
+        );
+        assert!(
+            (center[3] - top[3]).abs() > 0.01 || (center[4] - top[4]).abs() > 0.01,
+            "center shifts the ink box: {} vs {}",
+            center[3],
+            top[3]
+        );
+
+        state.set_letter_spacing(4.0);
+        let spaced = state.measure_text_values("Hello".to_owned());
+        assert_ne!(spaced, center);
+        assert!(
+            (spaced[0] - (center[0] + 20.0)).abs() < 0.01,
+            "letter spacing widens the advance: {} vs {}",
+            spaced[0],
+            center[0]
+        );
+
+        state.set_font("32px Arial".to_owned());
+        state.set_text_baseline("alphabetic".to_owned());
+        state.set_text_align("start".to_owned());
+        state.set_letter_spacing(0.0);
+        assert_eq!(state.measure_text_values("Hello".to_owned()), base);
+    }
+
+    /// The measure cache keeps a bounded number of entries and evicts half,
+    /// not all, when full; `clear` empties it.
+    #[test]
+    fn measure_cache_evicts_half_at_the_limit() {
+        let metrics = |i: usize| TextMetrics {
+            width: i as f32,
+            ascent: 1.0,
+            descent: 2.0,
+            left: 3.0,
+            right: 4.0,
+            font_ascent: 5.0,
+            font_descent: 6.0,
+        };
+        let key = |i: usize| MeasureKey {
+            font: Arc::from("400 16px \"Arial\""),
+            letter_spacing: 0,
+            baseline: TextBaseline::Alphabetic,
+            align: TextAlign::Start,
+            text: format!("text {i}"),
+        };
+        let mut cache = MeasureCache::default();
+        for i in 0..MEASURE_CACHE_LIMIT {
+            cache.insert(i as u64, key(i), metrics(i));
+        }
+        assert_eq!(cache.entries, MEASURE_CACHE_LIMIT);
+
+        let newest = MEASURE_CACHE_LIMIT;
+        let newest_text = format!("text {newest}");
+        let font = "400 16px \"Arial\"";
+        cache.insert(newest as u64, key(newest), metrics(newest));
+        assert!(
+            cache.entries <= MEASURE_CACHE_LIMIT,
+            "bounded: {}",
+            cache.entries
+        );
+        assert!(
+            cache.entries > MEASURE_CACHE_LIMIT / 4,
+            "half retained, not cleared: {}",
+            cache.entries
+        );
+        let got = cache
+            .get(
+                newest as u64,
+                font,
+                0,
+                TextBaseline::Alphabetic,
+                TextAlign::Start,
+                &newest_text,
+            )
+            .expect("the newest entry survives eviction");
+        assert_eq!(got.width, newest as f32);
+        assert_eq!(got.font_descent, 6.0);
+
+        cache.clear();
+        assert_eq!(cache.entries, 0);
+        assert!(
+            cache
+                .get(
+                    newest as u64,
+                    font,
+                    0,
+                    TextBaseline::Alphabetic,
+                    TextAlign::Start,
+                    &newest_text,
+                )
+                .is_none()
         );
     }
 
@@ -4137,7 +4524,7 @@ mod tests {
         let rgba = canvas.rgba();
         assert_eq!(rgba.len(), 200 * 100 * 4);
         let (left, top, right, bottom) = ink(&rgba, 200, 100).expect("ink");
-        let m = measured(&canvas, "Hello");
+        let m = measured(&mut canvas, "Hello");
         assert!(
             near(left, 10.0 - metric(&m, "actualBoundingBoxLeft"), 1.5),
             "{left}"
@@ -4234,13 +4621,13 @@ mod tests {
         let mut canvas = canvas(200, 100, "32px Arial");
         canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
         let alphabetic = ink(&canvas.rgba(), 200, 100).unwrap();
-        let m = measured(&canvas, "Hello");
+        let m = measured(&mut canvas, "Hello");
         let font_ascent = metric(&m, "fontBoundingBoxAscent");
         canvas.set_text_baseline("top".to_owned());
         canvas.clear_rect(0.0, 0.0, 200.0, 100.0);
         canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
         let top = ink(&canvas.rgba(), 200, 100).unwrap();
-        let m = measured(&canvas, "Hello");
+        let m = measured(&mut canvas, "Hello");
         assert!(near(top.1 - alphabetic.1, font_ascent, 1.5));
         assert!(near(
             top.1,
@@ -4252,7 +4639,7 @@ mod tests {
         canvas.clear_rect(0.0, 0.0, 200.0, 100.0);
         canvas.fill_text("Hello".to_owned(), 10.0, 60.0);
         let bottom = ink(&canvas.rgba(), 200, 100).unwrap();
-        let m = measured(&canvas, "Hello");
+        let m = measured(&mut canvas, "Hello");
         assert!(near(
             bottom.3,
             60.0 + metric(&m, "actualBoundingBoxDescent"),
@@ -4270,7 +4657,7 @@ mod tests {
         canvas.set_text_align("right".to_owned());
         canvas.fill_text("Hello".to_owned(), 150.0, 60.0);
         let right = ink(&canvas.rgba(), 200, 100).unwrap();
-        let m = measured(&canvas, "Hello");
+        let m = measured(&mut canvas, "Hello");
         assert!(near(
             right.2,
             150.0 + metric(&m, "actualBoundingBoxRight"),
@@ -4654,7 +5041,7 @@ mod tests {
         canvas.fill_text("Hello".to_owned(), 10.0, -150.0);
         let rgba = canvas.rgba();
         let (left, top, _, bottom) = ink(&rgba, 200, 200).expect("the shadow shows");
-        let m = measured(&canvas, "Hello");
+        let m = measured(&mut canvas, "Hello");
         assert!(
             near(
                 top,
@@ -4832,6 +5219,108 @@ mod tests {
         assert_eq!(pixel(&canvas.rgba(), 20, 0, 0), [0, 0, 0, 255]);
     }
 
+    /// Opaque canvas filled edge to edge.
+    fn opaque_canvas(width: u32, height: u32) -> NativeCanvas2D {
+        let mut canvas = NativeCanvas2D::new(width, height);
+        canvas.set_fill_color("red".to_owned());
+        canvas.fill_rect(0.0, 0.0, f64::from(width), f64::from(height));
+        canvas
+    }
+
+    /// `clearRect`'s integer fast paths: full-canvas clears, sub-rect
+    /// zeroing under an axis-aligned translate/scale, negative sizes doing
+    /// nothing and out-of-bounds rects clipping to the canvas.
+    #[test]
+    fn clear_rect_clears_pixel_rects_under_axis_aligned_transforms() {
+        let transparent =
+            |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().all(|px| *px == [0, 0, 0, 0]);
+        let mut canvas = opaque_canvas(4, 4);
+        canvas.clear_rect(0.0, 0.0, 4.0, 4.0);
+        assert!(transparent(&canvas.rgba()), "identity full rect");
+
+        let mut canvas = opaque_canvas(4, 4);
+        canvas.clear_rect(-3.0, -3.0, 20.0, 20.0);
+        assert!(transparent(&canvas.rgba()), "oversized rect");
+
+        let mut canvas = opaque_canvas(4, 4);
+        canvas.clear_rect(1.0, 1.0, -1.0, 1.0);
+        canvas.clear_rect(1.0, 1.0, 1.0, -1.0);
+        assert!(
+            canvas
+                .rgba()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255),
+            "negative sizes clear nothing"
+        );
+
+        let mut canvas = opaque_canvas(4, 4);
+        canvas.clear_rect(2.0, 2.0, 10.0, 10.0);
+        let rgba = canvas.rgba();
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = if x >= 2 && y >= 2 { 0 } else { 255 };
+                assert_eq!(pixel(&rgba, 4, x, y)[3], expected, "({x}, {y})");
+            }
+        }
+
+        let mut canvas = opaque_canvas(4, 4);
+        canvas.clear_rect(-2.0, -2.0, 4.0, 4.0);
+        let rgba = canvas.rgba();
+        for y in 0..4 {
+            for x in 0..4 {
+                let expected = if x < 2 && y < 2 { 0 } else { 255 };
+                assert_eq!(pixel(&rgba, 4, x, y)[3], expected, "({x}, {y})");
+            }
+        }
+
+        let mut canvas = opaque_canvas(8, 8);
+        canvas.translate(1.0, 1.0);
+        canvas.scale(2.0, 2.0);
+        canvas.clear_rect(1.0, 1.0, 2.0, 2.0);
+        let rgba = canvas.rgba();
+        for y in 0..8 {
+            for x in 0..8 {
+                let inside = (3..7).contains(&x) && (3..7).contains(&y);
+                let expected = if inside { 0 } else { 255 };
+                assert_eq!(pixel(&rgba, 8, x, y)[3], expected, "({x}, {y})");
+            }
+        }
+    }
+
+    /// Fractional and rotated `clearRect`s take the anti-aliased mask
+    /// fallback: fractional edges keep partial alpha instead of a hard
+    /// integer cut, and a rotated rect clears its rotated footprint.
+    #[test]
+    fn clear_rect_fractional_and_rotated_rects_use_the_mask_fallback() {
+        let mut canvas = opaque_canvas(4, 4);
+        canvas.clear_rect(1.5, 0.0, 1.0, 4.0);
+        let rgba = canvas.rgba();
+        for y in 0..4 {
+            let left = pixel(&rgba, 4, 1, y)[3];
+            let right = pixel(&rgba, 4, 2, y)[3];
+            assert!(
+                (1..=254).contains(&left),
+                "left edge (1, {y}) is partially cleared: {left}"
+            );
+            assert!(
+                (1..=254).contains(&right),
+                "right edge (2, {y}) is partially cleared: {right}"
+            );
+            assert_eq!(pixel(&rgba, 4, 0, y)[3], 255, "far left (0, {y})");
+            assert_eq!(pixel(&rgba, 4, 3, y)[3], 255, "far right (3, {y})");
+        }
+
+        let mut canvas = opaque_canvas(8, 8);
+        canvas.translate(4.0, 4.0);
+        canvas.rotate(std::f64::consts::FRAC_PI_4);
+        canvas.clear_rect(-2.0, -2.0, 4.0, 4.0);
+        let rgba = canvas.rgba();
+        assert_eq!(pixel(&rgba, 8, 4, 4)[3], 0, "the center is cleared");
+        assert_eq!(pixel(&rgba, 8, 0, 0)[3], 255, "the corner is kept");
+    }
+
     /// The state stack, and what resizing resets.
     #[test]
     fn the_state_stack_and_resizing() {
@@ -4900,7 +5389,7 @@ mod tests {
         canvas.clear_rect(0.0, 0.0, 10.0, 10.0);
         assert!(canvas.rgba().is_empty());
         assert!(
-            metric(&measured(&canvas, "Hello"), "width") > 60.0,
+            metric(&measured(&mut canvas, "Hello"), "width") > 60.0,
             "it still measures"
         );
         canvas.resize(0, 5);
@@ -4921,8 +5410,8 @@ mod tests {
         let (font, family) = system_sfnt();
         let loaded = NativeCanvas2D::register_font(font).expect("the font loads");
         assert_eq!(loaded, 1);
-        let canvas = canvas(8, 8, &format!("16px \"{family}\""));
-        assert!(metric(&measured(&canvas, "Hello"), "width") > 30.0);
+        let mut canvas = canvas(8, 8, &format!("16px \"{family}\""));
+        assert!(metric(&measured(&mut canvas, "Hello"), "width") > 30.0);
     }
 
     /// A 4 × 4 canvas of four opaque quadrants: red, green, blue, yellow.
@@ -4937,6 +5426,61 @@ mod tests {
         canvas.set_fill_color("yellow".to_owned());
         canvas.fill_rect(2.0, 2.0, 2.0, 2.0);
         canvas
+    }
+
+    /// `rgbaRect` reads a clipped sub-rectangle of straight RGBA pixels,
+    /// from a full read to edge clipping, empty results and semi-transparent
+    /// straight alpha.
+    #[test]
+    fn rgba_rect_reads_clipped_subrectangles_as_straight_rgba() {
+        let canvas = quadrants();
+        assert_eq!(canvas.rgba_rect(0, 0, 4, 4), canvas.rgba());
+        assert_eq!(
+            canvas.rgba_rect(1, 1, 2, 2),
+            [
+                [255, 0, 0, 255],
+                [0, 255, 0, 255],
+                [0, 0, 255, 255],
+                [255, 255, 0, 255],
+            ]
+            .concat()
+        );
+        assert_eq!(canvas.rgba_rect(3, 3, 5, 5), vec![255, 255, 0, 255]);
+
+        let full = canvas.rgba();
+        let sub = canvas.rgba_rect(1, 1, 10, 10);
+        assert_eq!(sub.len(), 3 * 3 * 4);
+        for y in 0..3 {
+            for x in 0..3 {
+                assert_eq!(
+                    pixel(&sub, 3, x, y),
+                    pixel(&full, 4, x + 1, y + 1),
+                    "({x}, {y})"
+                );
+            }
+        }
+
+        assert!(canvas.rgba_rect(0, 0, 0, 4).is_empty());
+        assert!(canvas.rgba_rect(0, 0, 4, 0).is_empty());
+        assert!(canvas.rgba_rect(4, 0, 1, 1).is_empty());
+        assert!(canvas.rgba_rect(0, 4, 1, 1).is_empty());
+        assert!(canvas.rgba_rect(10, 10, 2, 2).is_empty());
+        assert!(
+            canvas
+                .rgba_rect(u32::MAX, u32::MAX, u32::MAX, u32::MAX)
+                .is_empty()
+        );
+        assert!(canvas.rgba_rect(u32::MAX, 0, 10, 10).is_empty());
+        assert!(NativeCanvas2D::new(0, 0).rgba_rect(0, 0, 1, 1).is_empty());
+
+        let mut translucent = NativeCanvas2D::new(2, 2);
+        translucent.set_fill_color("rgba(255, 0, 0, 0.5)".to_owned());
+        translucent.fill_rect(0.0, 0.0, 2.0, 2.0);
+        assert_eq!(
+            translucent.rgba_rect(0, 0, 1, 1),
+            vec![255, 0, 0, 128],
+            "straight alpha"
+        );
     }
 
     /// Wraps TrueType/OpenType bytes as an uncompressed WOFF 1 file (each
@@ -5008,10 +5552,10 @@ mod tests {
                 .expect("WOFF alias loads"),
             1
         );
-        let aliased = canvas(8, 8, "16px nsh woff alias");
-        let plain = canvas(8, 8, &format!("16px \"{family}\""));
-        let aliased_width = metric(&measured(&aliased, "Hello"), "width");
-        let plain_width = metric(&measured(&plain, "Hello"), "width");
+        let mut aliased = canvas(8, 8, "16px nsh woff alias");
+        let mut plain = canvas(8, 8, &format!("16px \"{family}\""));
+        let aliased_width = metric(&measured(&mut aliased, "Hello"), "width");
+        let plain_width = metric(&measured(&mut plain, "Hello"), "width");
         assert!(aliased_width > 30.0, "width {aliased_width}");
         assert!(
             near(aliased_width, plain_width, 0.01),
@@ -5033,8 +5577,8 @@ mod tests {
                     .expect("WOFF2 alias loads")
                     >= 1
             );
-            let aliased = canvas(8, 8, "32px Nsh Outfit Alias");
-            assert!(metric(&measured(&aliased, "Hello"), "width") > 0.0);
+            let mut aliased = canvas(8, 8, "32px Nsh Outfit Alias");
+            assert!(metric(&measured(&mut aliased, "Hello"), "width") > 0.0);
         }
     }
 
@@ -5328,8 +5872,8 @@ mod tests {
         let families = NativeCanvas2D::font_families();
         let has_family = |name: &str| families.iter().any(|f| f == name);
 
-        let sample = canvas(8, 8, "32px Arial, sans-serif");
-        let metrics = measured(&sample, "|ÉqÅM");
+        let mut sample = canvas(8, 8, "32px Arial, sans-serif");
+        let metrics = measured(&mut sample, "|ÉqÅM");
         assert!(metric(&metrics, "width") > 0.0, "{metrics}");
         assert!(
             metric(&metrics, "actualBoundingBoxAscent") > 16.0,
@@ -5348,7 +5892,8 @@ mod tests {
                 near(metric(&metrics, "actualBoundingBoxDescent"), 6.734375, 0.05),
                 "{metrics}"
             );
-            let bold_italic = measured(&canvas(8, 8, "italic 900 20px Arial"), "|ÉqÅM");
+            let mut bold_italic_canvas = canvas(8, 8, "italic 900 20px Arial");
+            let bold_italic = measured(&mut bold_italic_canvas, "|ÉqÅM");
             assert!(
                 near(metric(&bold_italic, "width"), 62.2559, 0.15),
                 "{bold_italic}"
@@ -5364,8 +5909,8 @@ mod tests {
         }
 
         let mono = |weight: u16| {
-            let c = canvas(8, 8, &format!("{weight} 28px monospace"));
-            let m = measured(&c, "100 Weight");
+            let mut c = canvas(8, 8, &format!("{weight} 28px monospace"));
+            let m = measured(&mut c, "100 Weight");
             (metric(&m, "width"), metric(&m, "actualBoundingBoxAscent"))
         };
         let w100 = mono(100);
@@ -5406,7 +5951,7 @@ mod tests {
             let mut c = canvas(320, 64, &font);
             c.set_fill_color("white".to_owned());
             c.fill_text("Weight".to_owned(), 2.0, 48.0);
-            let m = measured(&c, "Weight");
+            let m = measured(&mut c, "Weight");
             (metric(&m, "width"), count(&c.rgba(), |alpha| alpha > 128))
         };
         let (w200, ink200) = measure_and_ink("Nsh Variable Test", 200);
@@ -5442,7 +5987,7 @@ mod tests {
             let mut c = canvas(320, 64, &font);
             c.set_fill_color("white".to_owned());
             c.fill_text("Weight".to_owned(), 2.0, 48.0);
-            let m = measured(&c, "Weight");
+            let m = measured(&mut c, "Weight");
             (metric(&m, "width"), count(&c.rgba(), |alpha| alpha > 128))
         };
         let (w400, ink400) = measure_and_ink("Nsh Auto Weight Test", 400);
@@ -5520,7 +6065,7 @@ mod tests {
             let mut c = canvas(320, 64, &font);
             c.set_fill_color("white".to_owned());
             c.fill_text("Bold".to_owned(), 2.0, 48.0);
-            let m = measured(&c, "Bold");
+            let m = measured(&mut c, "Bold");
             (metric(&m, "width"), count(&c.rgba(), |alpha| alpha > 128))
         };
         let (regular_width, regular_ink) = render("Nsh Fake Bold Single Weight Test", 400);
@@ -5555,12 +6100,12 @@ mod tests {
         assert_eq!(spec.to_css(), "italic small-caps 700 24px \"Arial\"");
         assert!(!FontSpec::parse("24px Arial").unwrap().small_caps);
 
-        let normal = canvas(8, 8, "36px Arial");
-        let caps = canvas(8, 8, "small-caps 36px Arial");
-        let upper_h = metric(&measured(&normal, "H"), "width");
-        let normal_h = metric(&measured(&normal, "h"), "width");
-        let caps_h = metric(&measured(&caps, "h"), "width");
-        let caps_upper_h = metric(&measured(&caps, "H"), "width");
+        let mut normal = canvas(8, 8, "36px Arial");
+        let mut caps = canvas(8, 8, "small-caps 36px Arial");
+        let upper_h = metric(&measured(&mut normal, "H"), "width");
+        let normal_h = metric(&measured(&mut normal, "h"), "width");
+        let caps_h = metric(&measured(&mut caps, "h"), "width");
+        let caps_upper_h = metric(&measured(&mut caps, "H"), "width");
         assert!(caps_h > 0.0 && caps_h < normal_h, "h {normal_h} → {caps_h}");
         assert!(near(caps_upper_h, upper_h, 0.01), "H stays full size");
         assert!(
@@ -5568,7 +6113,8 @@ mod tests {
             "h is H at 25px: {caps_h} vs {upper_h}"
         );
         assert!(
-            metric(&measured(&caps, "hello"), "width") < metric(&measured(&caps, "HELLO"), "width")
+            metric(&measured(&mut caps, "hello"), "width")
+                < metric(&measured(&mut caps, "HELLO"), "width")
         );
         let mut plain = canvas(160, 64, "40px Arial");
         plain.set_fill_color("white".to_owned());
