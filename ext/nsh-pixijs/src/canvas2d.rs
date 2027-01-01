@@ -198,14 +198,6 @@ static LOADED_FONTS: LazyLock<Mutex<LoadedFonts>> = LazyLock::new(|| Mutex::new(
 type FaceAxes = HashMap<cosmic_text::fontdb::ID, Option<(f32, f32)>>;
 static FACE_AXES: LazyLock<Mutex<FaceAxes>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// The shape and ink boxes of glyphs in em units, cached: `(left, top, right,
-/// bottom)` in font units over the em, y up, for a glyph at a weight with a
-/// synthesized italic if asked.
-type GlyphBox = [f32; 4];
-type GlyphBoxKey = (cosmic_text::fontdb::ID, u16, u16, bool);
-static GLYPH_BOXES: LazyLock<Mutex<HashMap<GlyphBoxKey, Option<GlyphBox>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
 /// A font resolved for shaping: the selected face and its font box metrics
 /// in pixels, cached by the canonical CSS font string so repeated measures
 /// of the same font (as kerning pair measurement does) do not scan the font
@@ -340,13 +332,64 @@ const MEASURE_CACHE_LIMIT: usize = 32768;
 static MEASURE_CACHE: LazyLock<Mutex<MeasureCache>> =
     LazyLock::new(|| Mutex::new(MeasureCache::default()));
 
-/// Drops cached font resolutions and measurements after the font database
-/// or a font family/alias changes.
+/// At most this many scaled glyph outlines or raster glyphs are kept in each
+/// map before half are evicted.
+const GLYPH_CACHE_LIMIT: usize = 4096;
+
+/// Scaled glyph outlines and rendered color/bitmap glyphs, keyed by the
+/// face, weight, glyph, font/raster size and raster kind that determine
+/// them; cleared when a font is registered. A hit skips the swash outline
+/// extraction or image render for every repeated glyph in every drawn or
+/// measured string.
+#[derive(Default)]
+struct GlyphCache {
+    outlines: HashMap<GlyphOutlineKey, Option<Arc<GlyphOutline>>>,
+    rasters: HashMap<GlyphRasterKey, Option<Arc<RasterGlyph>>>,
+}
+
+impl GlyphCache {
+    fn clear(&mut self) {
+        self.outlines.clear();
+        self.rasters.clear();
+    }
+
+    fn insert_outline(&mut self, key: GlyphOutlineKey, outline: Option<Arc<GlyphOutline>>) {
+        if self.outlines.len() >= GLYPH_CACHE_LIMIT {
+            evict_half(&mut self.outlines);
+        }
+        self.outlines.insert(key, outline);
+    }
+
+    fn insert_raster(&mut self, key: GlyphRasterKey, raster: Option<Arc<RasterGlyph>>) {
+        if self.rasters.len() >= GLYPH_CACHE_LIMIT {
+            evict_half(&mut self.rasters);
+        }
+        self.rasters.insert(key, raster);
+    }
+}
+
+/// Keeps half the entries when a glyph cache reaches its limit.
+fn evict_half<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+    let mut keep = false;
+    map.retain(|_, _| {
+        keep = !keep;
+        keep
+    });
+}
+
+static GLYPH_CACHE: LazyLock<Mutex<GlyphCache>> =
+    LazyLock::new(|| Mutex::new(GlyphCache::default()));
+
+/// Drops cached font resolutions, measurements and glyph artifacts after the
+/// font database or a font family/alias changes.
 fn clear_font_caches() {
     if let Ok(mut cache) = RESOLVED_FONTS.lock() {
         cache.clear();
     }
     if let Ok(mut cache) = MEASURE_CACHE.lock() {
+        cache.clear();
+    }
+    if let Ok(mut cache) = GLYPH_CACHE.lock() {
         cache.clear();
     }
 }
@@ -1794,8 +1837,9 @@ impl DeviceScale {
 /// A glyph that is an image: a color glyph (emoji) or an alpha mask.
 struct GlyphImage {
     /// Premultiplied, as `tiny-skia` draws it: a color glyph's own colors,
-    /// a mask's coverage through the paint.
-    pixmap: Pixmap,
+    /// a mask's coverage through the paint. Shared when the glyph came from
+    /// the raster cache.
+    pixmap: Arc<Pixmap>,
     /// The pixels per user unit it was scaled at.
     scale: f32,
     /// Its left edge from the glyph's origin, in its pixels.
@@ -1856,61 +1900,280 @@ impl TextRun {
     }
 }
 
-/// The control-point ink box of glyph `glyph_id` at `weight` in em units
-/// (`left`, `top`, `right`, `bottom`, y up), with a synthesized italic's
-/// shear when `fake_italic`; cached. Scaled at the em rather than at the
-/// target size, it carries the font units' precision, as Chrome's text
-/// bounds do.
-fn glyph_em_bounds(
+/// One pre-extracted swash outline command, in the y-up pixel space of its
+/// font size (before placement by the pen, y-down flip or synthetic italic).
+#[derive(Clone, Copy, Debug)]
+enum GlyphCommand {
+    MoveTo(f32, f32),
+    LineTo(f32, f32),
+    QuadTo(f32, f32, f32, f32),
+    CurveTo(f32, f32, f32, f32, f32, f32),
+    Close,
+}
+
+/// What determines a scaled glyph outline: its face, weight along the
+/// variable axis, glyph id and font size. The canvas transform does not
+/// affect it: glyph outlines are scaled at the font size and placed by the
+/// glyph's pen, so transforms only move the pen/path later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GlyphOutlineKey {
+    font_id: cosmic_text::fontdb::ID,
+    weight: u16,
+    glyph_id: u16,
+    size_bits: u32,
+}
+
+/// A glyph's outline at one font size, pre-extracted from swash, with its
+/// control-point bounds in swash space (`[x_min, x_max, y_min, y_max]`, y up)
+/// both plain and with the synthesized italic shear.
+struct GlyphOutline {
+    commands: Vec<GlyphCommand>,
+    plain_bounds: Option<[f32; 4]>,
+    italic_bounds: Option<[f32; 4]>,
+}
+
+/// Which swash source a raster glyph came from: color outline/bitmap first,
+/// or an alpha bitmap strike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum GlyphRasterKind {
+    Color,
+    Bitmap,
+}
+
+/// What determines a swash-rendered color or bitmap glyph: the face, weight,
+/// glyph id, effective raster pixel size (which includes the canvas
+/// transform's bitmap scale for drawn text) and source kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GlyphRasterKey {
+    kind: GlyphRasterKind,
+    font_id: cosmic_text::fontdb::ID,
+    weight: u16,
+    glyph_id: u16,
+    size_bits: u32,
+}
+
+/// The pixels of a rendered raster glyph: a color glyph's premultiplied
+/// pixmap (paint-independent), or a mask's raw coverage to be colored through
+/// the current paint at its pen.
+enum GlyphPixels {
+    Color(Arc<Pixmap>),
+    Mask(Arc<[u8]>),
+}
+
+/// A swash-rendered color or bitmap glyph at one raster pixel size, with the
+/// placement metrics swash reports for that size.
+struct RasterGlyph {
+    width: u32,
+    height: u32,
+    left: i32,
+    top: i32,
+    pixels: GlyphPixels,
+}
+
+/// The scaled outline of `glyph_id` at `size` pixels, cached by face, weight,
+/// glyph and size; `None` when there is no outline (an image glyph or a
+/// missing glyph), cached too so repeated draws do not retry swash.
+fn glyph_outline(
     font_system: &mut FontSystem,
     scale: &mut ScaleContext,
     font_id: cosmic_text::fontdb::ID,
     weight: Weight,
     glyph_id: u16,
-    fake_italic: bool,
-) -> Option<GlyphBox> {
-    let key = (font_id, weight.0, glyph_id, fake_italic);
-    if let Some(hit) = GLYPH_BOXES
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(&key).copied())
+    size: f32,
+) -> Option<Arc<GlyphOutline>> {
+    let key = GlyphOutlineKey {
+        font_id,
+        weight: weight.0,
+        glyph_id,
+        size_bits: size.to_bits(),
+    };
+    if let Ok(cache) = GLYPH_CACHE.lock()
+        && let Some(hit) = cache.outlines.get(&key)
     {
-        return hit;
+        return hit.clone();
     }
     let computed = (|| {
         let face = font_system.get_font(font_id, weight)?;
-        let upem = f32::from(face.metrics().units_per_em);
-        if !upem.is_finite() || upem <= 0.0 {
-            return None;
-        }
         let swash = face.as_swash();
-        let mut scaler = scaler_for(scale, swash, weight, upem);
+        let mut scaler = scaler_for(scale, swash, weight, size);
         let outline = scaler.scale_outline(glyph_id)?;
-        let points = outline.points();
-        if points.is_empty() {
+        let mut commands = Vec::new();
+        for command in outline.path().commands() {
+            commands.push(match command {
+                Command::MoveTo(p) => GlyphCommand::MoveTo(p.x, p.y),
+                Command::LineTo(p) => GlyphCommand::LineTo(p.x, p.y),
+                Command::QuadTo(c, p) => GlyphCommand::QuadTo(c.x, c.y, p.x, p.y),
+                Command::CurveTo(c1, c2, p) => {
+                    GlyphCommand::CurveTo(c1.x, c1.y, c2.x, c2.y, p.x, p.y)
+                }
+                Command::Close => GlyphCommand::Close,
+            });
+        }
+        if commands.is_empty() {
             return None;
         }
-        let mut x0 = f32::INFINITY;
-        let mut x1 = f32::NEG_INFINITY;
-        let mut y0 = f32::INFINITY;
-        let mut y1 = f32::NEG_INFINITY;
-        for point in points {
-            let x = if fake_italic {
-                point.x + point.y * TAN_14
-            } else {
-                point.x
-            };
-            x0 = x0.min(x);
-            x1 = x1.max(x);
-            y0 = y0.min(point.y);
-            y1 = y1.max(point.y);
-        }
-        Some([x0 / upem, y1 / upem, x1 / upem, y0 / upem])
+        let points = outline.points();
+        let bounds = if points.is_empty() {
+            None
+        } else {
+            let mut x0 = f32::INFINITY;
+            let mut x1 = f32::NEG_INFINITY;
+            let mut y0 = f32::INFINITY;
+            let mut y1 = f32::NEG_INFINITY;
+            let mut italic_x0 = f32::INFINITY;
+            let mut italic_x1 = f32::NEG_INFINITY;
+            for point in points {
+                x0 = x0.min(point.x);
+                x1 = x1.max(point.x);
+                y0 = y0.min(point.y);
+                y1 = y1.max(point.y);
+                let lean = point.x + point.y * TAN_14;
+                italic_x0 = italic_x0.min(lean);
+                italic_x1 = italic_x1.max(lean);
+            }
+            Some(([x0, x1, y0, y1], [italic_x0, italic_x1, y0, y1]))
+        };
+        let (plain_bounds, italic_bounds) = match bounds {
+            Some((plain, italic)) => (Some(plain), Some(italic)),
+            None => (None, None),
+        };
+        Some(Arc::new(GlyphOutline {
+            commands,
+            plain_bounds,
+            italic_bounds,
+        }))
     })();
-    if let Ok(mut cache) = GLYPH_BOXES.lock() {
-        cache.insert(key, computed);
+    if let Ok(mut cache) = GLYPH_CACHE.lock() {
+        cache.insert_outline(key, computed.clone());
     }
     computed
+}
+
+/// Swash renders `glyph_id` at `size` raster pixels as a color glyph (color
+/// outlines then color bitmaps) or an alpha bitmap strike, cached by face,
+/// weight, glyph, raster size and kind. `None` (cached too) when swash has no
+/// usable image; a subpixel mask is unusable as a canvas glyph image.
+fn glyph_raster(
+    font_system: &mut FontSystem,
+    scale: &mut ScaleContext,
+    font_id: cosmic_text::fontdb::ID,
+    weight: Weight,
+    glyph_id: u16,
+    size: f32,
+    kind: GlyphRasterKind,
+) -> Option<Arc<RasterGlyph>> {
+    let key = GlyphRasterKey {
+        kind,
+        font_id,
+        weight: weight.0,
+        glyph_id,
+        size_bits: size.to_bits(),
+    };
+    if let Ok(cache) = GLYPH_CACHE.lock()
+        && let Some(hit) = cache.rasters.get(&key)
+    {
+        return hit.clone();
+    }
+    let computed = (|| {
+        let face = font_system.get_font(font_id, weight)?;
+        let swash = face.as_swash();
+        let mut scaler = scaler_for(scale, swash, weight, size);
+        let image = match kind {
+            GlyphRasterKind::Color => Render::new(&[
+                Source::ColorOutline(0),
+                Source::ColorBitmap(StrikeWith::BestFit),
+            ])
+            .format(Format::Alpha)
+            .render(&mut scaler, glyph_id)?,
+            GlyphRasterKind::Bitmap => Render::new(&[Source::Bitmap(StrikeWith::BestFit)])
+                .format(Format::Alpha)
+                .render(&mut scaler, glyph_id)?,
+        };
+        let (width, height) = (image.placement.width, image.placement.height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let pixels = match image.content {
+            Content::Color => {
+                let mut data = Vec::with_capacity(image.data.len());
+                for px in image.data.as_chunks::<4>().0 {
+                    let [r, g, b, alpha] = *px;
+                    data.extend_from_slice(&[
+                        at_alpha(r, alpha),
+                        at_alpha(g, alpha),
+                        at_alpha(b, alpha),
+                        alpha,
+                    ]);
+                }
+                let size = IntSize::from_wh(width, height)?;
+                let pixmap = Pixmap::from_vec(data, size)?;
+                GlyphPixels::Color(Arc::new(pixmap))
+            }
+            Content::Mask => GlyphPixels::Mask(Arc::from(image.data.as_slice())),
+            Content::SubpixelMask => return None,
+        };
+        Some(Arc::new(RasterGlyph {
+            width,
+            height,
+            left: image.placement.left,
+            top: image.placement.top,
+            pixels,
+        }))
+    })();
+    if let Ok(mut cache) = GLYPH_CACHE.lock() {
+        cache.insert_raster(key, computed.clone());
+    }
+    computed
+}
+
+/// An image glyph placed for drawing from a cached raster: its color
+/// pixels shared, or a mask's coverage colored through `paint` at `pen` and
+/// scaled by `scale` pixels per user unit.
+fn glyph_image_from_raster(
+    raster: &RasterGlyph,
+    paint: &PaintStyle,
+    pen: Point,
+    scale: f32,
+) -> Option<GlyphImage> {
+    let pixmap = match &raster.pixels {
+        GlyphPixels::Color(pixmap) => Arc::clone(pixmap),
+        GlyphPixels::Mask(mask) => {
+            let (width, height) = (raster.width, raster.height);
+            let mut data = Vec::with_capacity((width * height * 4) as usize);
+            for (index, value) in mask.iter().enumerate() {
+                let (x, y) = (index % width as usize, index / width as usize);
+                let user = Point::from_xy(
+                    pen.x + (raster.left as f32 + x as f32 + 0.5) / scale,
+                    pen.y + (-(raster.top as f32) + y as f32 + 0.5) / scale,
+                );
+                let mut sampled = paint.sample(user.x, user.y);
+                sampled.apply_opacity(f32::from(*value) / 255.0);
+                let px = sampled.premultiply().to_color_u8();
+                data.extend_from_slice(&[px.red(), px.green(), px.blue(), px.alpha()]);
+            }
+            let size = IntSize::from_wh(width, height)?;
+            let pixmap = Pixmap::from_vec(data, size)?;
+            Arc::new(pixmap)
+        }
+    };
+    Some(GlyphImage {
+        pixmap,
+        scale,
+        left: raster.left as f32,
+        top: raster.top as f32,
+        pen,
+    })
+}
+
+/// The bounds a cached raster glyph occupies for measurement: the same box
+/// [`GlyphImage`] reports, without converting its pixels.
+fn raster_measure_bounds(raster: &RasterGlyph, pen: Point, scale: f32) -> Option<Rect> {
+    Rect::from_xywh(
+        pen.x + raster.left as f32 / scale,
+        pen.y - raster.top as f32 / scale,
+        raster.width as f32 / scale,
+        raster.height as f32 / scale,
+    )
 }
 
 /// What a laid-out line draws at `origin` under `transform`: every glyph's
@@ -1937,13 +2200,13 @@ fn build_text_run(
             origin.x + glyph.x + glyph.font_size * glyph.x_offset,
             origin.y + glyph.y - glyph.font_size * glyph.y_offset,
         );
-        let Some(face) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
-            continue;
-        };
-        let swash = face.as_swash();
         // A color glyph first, as an image at the device's scale: a bitmap
         // font's emoji carries a placeholder outline too, which must not win.
         let (color, bitmaps) = {
+            let Some(face) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
+                continue;
+            };
+            let swash = face.as_swash();
             let scaler = scaler_for(scale, swash, glyph.font_weight, glyph.font_size);
             (
                 scaler.has_color_outlines() || scaler.has_color_bitmaps(),
@@ -1952,15 +2215,16 @@ fn build_text_run(
         };
         if color {
             let size = (glyph.font_size * bitmap_scale).max(1.0);
-            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
-            let image = Render::new(&[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-            ])
-            .format(Format::Alpha)
-            .render(&mut image_scaler, glyph.glyph_id);
-            if let Some(image) = image
-                && let Some(glyph_image) = glyph_image(&image, paint, pen, size / glyph.font_size)
+            if let Some(raster) = glyph_raster(
+                font_system,
+                scale,
+                glyph.font_id,
+                glyph.font_weight,
+                glyph.glyph_id,
+                size,
+                GlyphRasterKind::Color,
+            ) && let Some(glyph_image) =
+                glyph_image_from_raster(&raster, paint, pen, size / glyph.font_size)
             {
                 include(&mut bounds, glyph_image.bounds());
                 images.push(glyph_image);
@@ -1969,23 +2233,30 @@ fn build_text_run(
         }
         // The glyph's own outline, as vectors.
         let fake_italic = glyph.cache_key_flags.contains(CacheKeyFlags::FAKE_ITALIC);
+        if let Some(outline) = glyph_outline(
+            font_system,
+            scale,
+            glyph.font_id,
+            glyph.font_weight,
+            glyph.glyph_id,
+            glyph.font_size,
+        ) && append_outline_commands(&mut builder, &outline, pen, fake_italic)
         {
-            let mut scaler = scaler_for(scale, swash, glyph.font_weight, glyph.font_size);
-            if let Some(outline) = scaler.scale_outline(glyph.glyph_id)
-                && append_outline(&mut builder, outline.path(), pen, fake_italic)
-            {
-                continue;
-            }
+            continue;
         }
         // An alpha bitmap strike, as an image colored through the paint.
         if bitmaps {
             let size = (glyph.font_size * bitmap_scale).max(1.0);
-            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
-            let image = Render::new(&[Source::Bitmap(StrikeWith::BestFit)])
-                .format(Format::Alpha)
-                .render(&mut image_scaler, glyph.glyph_id);
-            if let Some(image) = image
-                && let Some(glyph_image) = glyph_image(&image, paint, pen, size / glyph.font_size)
+            if let Some(raster) = glyph_raster(
+                font_system,
+                scale,
+                glyph.font_id,
+                glyph.font_weight,
+                glyph.glyph_id,
+                size,
+                GlyphRasterKind::Bitmap,
+            ) && let Some(glyph_image) =
+                glyph_image_from_raster(&raster, paint, pen, size / glyph.font_size)
             {
                 include(&mut bounds, glyph_image.bounds());
                 images.push(glyph_image);
@@ -2015,30 +2286,10 @@ fn build_text_run(
     }
 }
 
-/// The bounds an image glyph occupies for measurement, from its placement
-/// and size, without converting its pixels: the same box [`GlyphImage`]
-/// reports.
-fn image_measure_bounds(
-    image: &swash::scale::image::Image,
-    pen: Point,
-    scale: f32,
-) -> Option<Rect> {
-    let (width, height) = (image.placement.width, image.placement.height);
-    if width == 0 || height == 0 || matches!(image.content, Content::SubpixelMask) {
-        return None;
-    }
-    Rect::from_xywh(
-        pen.x + image.placement.left as f32 / scale,
-        pen.y - image.placement.top as f32 / scale,
-        width as f32 / scale,
-        height as f32 / scale,
-    )
-}
-
 /// Measures the ink bounds of a laid-out line without building glyph paths
-/// or painting glyph images: outline glyphs use their cached em-box bounds
-/// and image glyphs their rendered placement. This is what `measureText`
-/// needs, and avoids the outline scaling and path building `fillText` does.
+/// or painting glyph images: outline glyphs use their cached scaled outline
+/// bounds and image glyphs their cached rendered placement. This is what
+/// `measureText` needs, and reuses the same glyph artifacts `fillText` does.
 fn measure_run_ink(
     font_system: &mut FontSystem,
     scale: &mut ScaleContext,
@@ -2052,11 +2303,11 @@ fn measure_run_ink(
             origin.x + glyph.x + glyph.font_size * glyph.x_offset,
             origin.y + glyph.y - glyph.font_size * glyph.y_offset,
         );
-        let Some(face) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
-            continue;
-        };
-        let swash = face.as_swash();
         let (color, bitmaps) = {
+            let Some(face) = font_system.get_font(glyph.font_id, glyph.font_weight) else {
+                continue;
+            };
+            let swash = face.as_swash();
             let scaler = scaler_for(scale, swash, glyph.font_weight, glyph.font_size);
             (
                 scaler.has_color_outlines() || scaler.has_color_bitmaps(),
@@ -2065,37 +2316,38 @@ fn measure_run_ink(
         };
         if color {
             let size = glyph.font_size.max(1.0);
-            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
-            let image = Render::new(&[
-                Source::ColorOutline(0),
-                Source::ColorBitmap(StrikeWith::BestFit),
-            ])
-            .format(Format::Alpha)
-            .render(&mut image_scaler, glyph.glyph_id);
-            if let Some(image) = image
-                && let Some(rect) = image_measure_bounds(&image, pen, size / glyph.font_size)
+            if let Some(raster) = glyph_raster(
+                font_system,
+                scale,
+                glyph.font_id,
+                glyph.font_weight,
+                glyph.glyph_id,
+                size,
+                GlyphRasterKind::Color,
+            ) && let Some(rect) = raster_measure_bounds(&raster, pen, size / glyph.font_size)
             {
                 include(&mut ink, Some(rect));
                 continue;
             }
         }
         let fake_italic = glyph.cache_key_flags.contains(CacheKeyFlags::FAKE_ITALIC);
-        if let Some(boxes) = glyph_em_bounds(
+        if let Some(outline) = glyph_outline(
             font_system,
             scale,
             glyph.font_id,
             glyph.font_weight,
             glyph.glyph_id,
-            fake_italic,
-        ) {
-            let size = glyph.font_size;
-            let pen_x = origin.x + glyph.x + size * glyph.x_offset;
-            let pen_y = origin.y + glyph.y - size * glyph.y_offset;
+            glyph.font_size,
+        ) && let Some(bounds) = if fake_italic {
+            outline.italic_bounds
+        } else {
+            outline.plain_bounds
+        } {
             if let Some(rect) = Rect::from_ltrb(
-                pen_x + boxes[0] * size,
-                pen_y - boxes[1] * size,
-                pen_x + boxes[2] * size,
-                pen_y - boxes[3] * size,
+                pen.x + bounds[0],
+                pen.y - bounds[3],
+                pen.x + bounds[1],
+                pen.y - bounds[2],
             ) {
                 include(&mut ink, Some(rect));
             }
@@ -2103,12 +2355,15 @@ fn measure_run_ink(
         }
         if bitmaps {
             let size = glyph.font_size.max(1.0);
-            let mut image_scaler = scaler_for(scale, swash, glyph.font_weight, size);
-            let image = Render::new(&[Source::Bitmap(StrikeWith::BestFit)])
-                .format(Format::Alpha)
-                .render(&mut image_scaler, glyph.glyph_id);
-            if let Some(image) = image
-                && let Some(rect) = image_measure_bounds(&image, pen, size / glyph.font_size)
+            if let Some(raster) = glyph_raster(
+                font_system,
+                scale,
+                glyph.font_id,
+                glyph.font_weight,
+                glyph.glyph_id,
+                size,
+                GlyphRasterKind::Bitmap,
+            ) && let Some(rect) = raster_measure_bounds(&raster, pen, size / glyph.font_size)
             {
                 include(&mut ink, Some(rect));
             }
@@ -2146,107 +2401,44 @@ fn scaler_for<'a>(
     builder.build()
 }
 
-/// `outline`'s commands appended to `builder`, moved to `pen` and turned
-/// y-down (swash's outlines are y-up), leaning right by the 14° of a
+/// A cached outline's commands appended to `builder`, moved to `pen` and
+/// turned y-down (swash's outlines are y-up), leaning right by the 14° of a
 /// synthesized italic when `fake_italic`; whether any was appended.
-fn append_outline(
+fn append_outline_commands(
     builder: &mut PathBuilder,
-    outline: impl PathData,
+    outline: &GlyphOutline,
     pen: Point,
     fake_italic: bool,
 ) -> bool {
-    let point = |p: swash::zeno::Point| {
-        let lean = if fake_italic { p.y * TAN_14 } else { 0.0 };
-        Point::from_xy(pen.x + p.x + lean, pen.y - p.y)
+    if outline.commands.is_empty() {
+        return false;
+    }
+    let point = |x: f32, y: f32| {
+        let lean = if fake_italic { y * TAN_14 } else { 0.0 };
+        Point::from_xy(pen.x + x + lean, pen.y - y)
     };
-    let mut appended = false;
-    for command in outline.commands() {
-        appended = true;
-        match command {
-            Command::MoveTo(p) => {
-                let p = point(p);
+    for command in &outline.commands {
+        match *command {
+            GlyphCommand::MoveTo(x, y) => {
+                let p = point(x, y);
                 builder.move_to(p.x, p.y);
             }
-            Command::LineTo(p) => {
-                let p = point(p);
+            GlyphCommand::LineTo(x, y) => {
+                let p = point(x, y);
                 builder.line_to(p.x, p.y);
             }
-            Command::QuadTo(c, p) => {
-                let (c, p) = (point(c), point(p));
+            GlyphCommand::QuadTo(cx, cy, x, y) => {
+                let (c, p) = (point(cx, cy), point(x, y));
                 builder.quad_to(c.x, c.y, p.x, p.y);
             }
-            Command::CurveTo(c1, c2, p) => {
-                let (c1, c2, p) = (point(c1), point(c2), point(p));
+            GlyphCommand::CurveTo(c1x, c1y, c2x, c2y, x, y) => {
+                let (c1, c2, p) = (point(c1x, c1y), point(c2x, c2y), point(x, y));
                 builder.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y);
             }
-            Command::Close => builder.close(),
+            GlyphCommand::Close => builder.close(),
         }
     }
-    appended
-}
-
-/// An image glyph placed for drawing: its pixels premultiplied (a color
-/// glyph's own colors, a mask's coverage through `paint`), scaled by
-/// `scale` pixels per user unit from `pen`. `None` for an image with no
-/// pixels.
-fn glyph_image(
-    image: &swash::scale::image::Image,
-    paint: &PaintStyle,
-    pen: Point,
-    scale: f32,
-) -> Option<GlyphImage> {
-    let pixmap = bitmap_pixmap(image, paint, pen, scale)?;
-    Some(GlyphImage {
-        pixmap,
-        scale,
-        left: image.placement.left as f32,
-        top: image.placement.top as f32,
-        pen,
-    })
-}
-
-/// An image glyph as `tiny-skia` pixels, premultiplied: a color glyph's
-/// own colors, or a mask's coverage through `paint`, sampled where the
-/// device puts each of its pixels (`scale` pixels per user unit from `pen`).
-fn bitmap_pixmap(
-    image: &swash::scale::image::Image,
-    paint: &PaintStyle,
-    pen: Point,
-    scale: f32,
-) -> Option<Pixmap> {
-    let (width, height) = (image.placement.width, image.placement.height);
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let mut data = Vec::with_capacity((width * height * 4) as usize);
-    match image.content {
-        Content::Color => {
-            for px in image.data.as_chunks::<4>().0 {
-                let [r, g, b, alpha] = *px;
-                data.extend_from_slice(&[
-                    at_alpha(r, alpha),
-                    at_alpha(g, alpha),
-                    at_alpha(b, alpha),
-                    alpha,
-                ]);
-            }
-        }
-        Content::Mask => {
-            for (index, mask) in image.data.iter().enumerate() {
-                let (x, y) = (index % width as usize, index / width as usize);
-                let user = Point::from_xy(
-                    pen.x + (image.placement.left as f32 + x as f32 + 0.5) / scale,
-                    pen.y + (-(image.placement.top as f32) + y as f32 + 0.5) / scale,
-                );
-                let mut sampled = paint.sample(user.x, user.y);
-                sampled.apply_opacity(f32::from(*mask) / 255.0);
-                let px = sampled.premultiply().to_color_u8();
-                data.extend_from_slice(&[px.red(), px.green(), px.blue(), px.alpha()]);
-            }
-        }
-        Content::SubpixelMask => return None,
-    }
-    Pixmap::from_vec(data, IntSize::from_wh(width, height)?)
+    true
 }
 
 /// A sub-rectangle of `source`, premultiplied as it is: copied pixel for
@@ -2294,6 +2486,93 @@ fn crop_pixmap(source: PixmapRef, sx: f32, sy: f32, sw: f32, sh: f32) -> Option<
     }
 }
 
+/// A source rectangle clipped to its image, with the destination rectangle
+/// adjusted to the portion that remains.
+struct ClippedPixmapDraw {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    dx: f32,
+    dy: f32,
+    dw: f32,
+    dh: f32,
+}
+
+/// Clips source `(sx, sy, sw, sh)` of a `src_w × src_h` image to its bounds,
+/// adjusting destination `(dx, dy, dw, dh)` to the remaining source portion;
+/// `None` when nothing remains or the adjusted rectangle is not a finite
+/// positive rect.
+#[allow(clippy::too_many_arguments)]
+fn clip_pixmap_draw(
+    src_w: f32,
+    src_h: f32,
+    sx: f32,
+    sy: f32,
+    sw: f32,
+    sh: f32,
+    dx: f32,
+    dy: f32,
+    dw: f32,
+    dh: f32,
+) -> Option<ClippedPixmapDraw> {
+    if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 || src_w <= 0.0 || src_h <= 0.0 {
+        return None;
+    }
+    let left = sx.max(0.0);
+    let top = sy.max(0.0);
+    let right = (sx + sw).min(src_w);
+    let bottom = (sy + sh).min(src_h);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let u0 = (left - sx) / sw;
+    let u1 = (right - sx) / sw;
+    let v0 = (top - sy) / sh;
+    let v1 = (bottom - sy) / sh;
+    let (dx, dy) = (dx + u0 * dw, dy + v0 * dh);
+    let (dw, dh) = ((u1 - u0) * dw, (v1 - v0) * dh);
+    if ![dx, dy, dw, dh].iter().all(|value| value.is_finite()) || dw <= 0.0 || dh <= 0.0 {
+        return None;
+    }
+    Some(ClippedPixmapDraw {
+        left,
+        top,
+        right,
+        bottom,
+        dx,
+        dy,
+        dw,
+        dh,
+    })
+}
+
+/// Premultiplies the straight RGBA8 region `(x, y, width, height)` of `raw`
+/// (a `raw_width`-wide image) into a tight pixmap.
+fn premultiply_region(
+    raw: &[u8],
+    raw_width: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Option<Pixmap> {
+    let stride = raw_width as usize * 4;
+    let row_len = width as usize * 4;
+    let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+    for row in y..y.checked_add(height)? {
+        let start = (row as usize)
+            .checked_mul(stride)?
+            .checked_add(x as usize * 4)?;
+        let row_bytes = raw.get(start..start.checked_add(row_len)?)?;
+        for px in row_bytes.as_chunks::<4>().0 {
+            let [r, g, b, a] = *px;
+            data.extend_from_slice(&[at_alpha(r, a), at_alpha(g, a), at_alpha(b, a), a]);
+        }
+    }
+    Pixmap::from_vec(data, IntSize::from_wh(width, height)?)
+}
+
 /// Draws `run` into `pixmap` under `transform`: its path filled with
 /// `paint`, or stroked with it when `stroke` is given; its images blitted
 /// (a fill's: a stroke is of an outline, which an image has none of).
@@ -2335,7 +2614,7 @@ fn paint_run(
             pixmap.draw_pixmap(
                 (at.x + image.left).round() as i32,
                 (at.y - image.top).round() as i32,
-                image.pixmap.as_ref(),
+                image.pixmap.as_ref().as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),
                 None,
@@ -2352,7 +2631,7 @@ fn paint_run(
             pixmap.draw_pixmap(
                 0,
                 0,
-                image.pixmap.as_ref(),
+                image.pixmap.as_ref().as_ref(),
                 &PixmapPaint::default(),
                 ts,
                 None,
@@ -3020,24 +3299,104 @@ impl NativeCanvas2D {
         dw: f64,
         dh: f64,
     ) {
+        if self.pixmap.is_none() {
+            return;
+        }
         let Ok(image) = source.pixels() else {
             return;
         };
         if image.width() == 0 || image.height() == 0 {
             return;
         }
-        let mut data = Vec::with_capacity(image.as_raw().len());
-        for px in image.as_raw().as_chunks::<4>().0 {
-            let [r, g, b, a] = *px;
-            data.extend_from_slice(&[at_alpha(r, a), at_alpha(g, a), at_alpha(b, a), a]);
+        let (Some(sx), Some(sy), Some(sw), Some(sh), Some(dx), Some(dy), Some(dw), Some(dh)) = (
+            finite(sx),
+            finite(sy),
+            finite(sw),
+            finite(sh),
+            finite(dx),
+            finite(dy),
+            finite(dw),
+            finite(dh),
+        ) else {
+            return;
+        };
+        let Some(clipped) = clip_pixmap_draw(
+            image.width() as f32,
+            image.height() as f32,
+            sx,
+            sy,
+            sw,
+            sh,
+            dx,
+            dy,
+            dw,
+            dh,
+        ) else {
+            return;
+        };
+        let raw = image.as_raw();
+        let whole = |value: f32| (value - value.round()).abs() < 0.001;
+        if whole(clipped.left)
+            && whole(clipped.top)
+            && whole(clipped.right - clipped.left)
+            && whole(clipped.bottom - clipped.top)
+        {
+            let x = clipped.left.round();
+            let y = clipped.top.round();
+            let w = (clipped.right - clipped.left).round();
+            let h = (clipped.bottom - clipped.top).round();
+            if x < 0.0 || y < 0.0 || w <= 0.0 || h <= 0.0 {
+                return;
+            }
+            let (x, y, w, h) = (x as u32, y as u32, w as u32, h as u32);
+            if x >= image.width()
+                || y >= image.height()
+                || w > image.width() - x
+                || h > image.height() - y
+            {
+                return;
+            }
+            let Some(pixmap) = premultiply_region(raw, image.width(), x, y, w, h) else {
+                return;
+            };
+            self.draw_cropped_pixmap(
+                pixmap.as_ref(),
+                clipped.dx,
+                clipped.dy,
+                clipped.dw,
+                clipped.dh,
+            );
+            return;
         }
-        let Some(size) = IntSize::from_wh(image.width(), image.height()) else {
+        // A resampled crop can read one pixel past the rounded source rect
+        // on each side; premultiply that tight window and let `crop_pixmap`
+        // sample it exactly as it would the full image.
+        let x0 = (clipped.left.floor() as i64 - 1).clamp(0, i64::from(image.width())) as u32;
+        let y0 = (clipped.top.floor() as i64 - 1).clamp(0, i64::from(image.height())) as u32;
+        let x1 = (clipped.right.ceil() as i64 + 1).clamp(0, i64::from(image.width())) as u32;
+        let y1 = (clipped.bottom.ceil() as i64 + 1).clamp(0, i64::from(image.height())) as u32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let Some(pixmap) = premultiply_region(raw, image.width(), x0, y0, x1 - x0, y1 - y0) else {
             return;
         };
-        let Some(pixmap) = Pixmap::from_vec(data, size) else {
+        let Some(cropped) = crop_pixmap(
+            pixmap.as_ref(),
+            clipped.left - x0 as f32,
+            clipped.top - y0 as f32,
+            clipped.right - clipped.left,
+            clipped.bottom - clipped.top,
+        ) else {
             return;
         };
-        self.draw_pixmap_rect(pixmap.as_ref(), sx, sy, sw, sh, dx, dy, dw, dh);
+        self.draw_cropped_pixmap(
+            cropped.as_ref(),
+            clipped.dx,
+            clipped.dy,
+            clipped.dw,
+            clipped.dh,
+        );
     }
 
     /// Starts a new current path, replacing any before.
@@ -3482,37 +3841,48 @@ impl NativeCanvas2D {
         ) else {
             return;
         };
-        if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
-            return;
-        }
-        let (src_w, src_h) = (source.width() as f32, source.height() as f32);
-        if src_w <= 0.0 || src_h <= 0.0 {
-            return;
-        }
-        let left = sx.max(0.0);
-        let top = sy.max(0.0);
-        let right = (sx + sw).min(src_w);
-        let bottom = (sy + sh).min(src_h);
-        if right <= left || bottom <= top {
-            return;
-        }
-        let u0 = (left - sx) / sw;
-        let u1 = (right - sx) / sw;
-        let v0 = (top - sy) / sh;
-        let v1 = (bottom - sy) / sh;
-        let (adj_dx, adj_dy) = (dx + u0 * dw, dy + v0 * dh);
-        let (adj_dw, adj_dh) = ((u1 - u0) * dw, (v1 - v0) * dh);
-        if ![adj_dx, adj_dy, adj_dw, adj_dh]
-            .iter()
-            .all(|value| value.is_finite())
-            || adj_dw <= 0.0
-            || adj_dh <= 0.0
-        {
-            return;
-        }
-        let Some(cropped) = crop_pixmap(source, left, top, right - left, bottom - top) else {
+        let Some(clipped) = clip_pixmap_draw(
+            source.width() as f32,
+            source.height() as f32,
+            sx,
+            sy,
+            sw,
+            sh,
+            dx,
+            dy,
+            dw,
+            dh,
+        ) else {
             return;
         };
+        let Some(cropped) = crop_pixmap(
+            source,
+            clipped.left,
+            clipped.top,
+            clipped.right - clipped.left,
+            clipped.bottom - clipped.top,
+        ) else {
+            return;
+        };
+        self.draw_cropped_pixmap(
+            cropped.as_ref(),
+            clipped.dx,
+            clipped.dy,
+            clipped.dw,
+            clipped.dh,
+        );
+    }
+
+    /// Draws an already cropped pixmap into `(adj_dx, adj_dy, adj_dw, adj_dh)`
+    /// under the canvas transform, casting the shadow.
+    fn draw_cropped_pixmap(
+        &mut self,
+        cropped: PixmapRef,
+        adj_dx: f32,
+        adj_dy: f32,
+        adj_dw: f32,
+        adj_dh: f32,
+    ) {
         let cw = cropped.width() as f32;
         let ch = cropped.height() as f32;
         let local_to_user = Transform::from_row(adj_dw / cw, 0.0, 0.0, adj_dh / ch, adj_dx, adj_dy);
@@ -3554,7 +3924,7 @@ impl NativeCanvas2D {
                         state.shadow_offset_y - y as f32,
                     )
                     .pre_concat(local_to_user);
-                plane.draw_pixmap(0, 0, cropped.as_ref(), &paint, transform, None);
+                plane.draw_pixmap(0, 0, cropped, &paint, transform, None);
                 let mut alpha: Vec<u8> = plane.pixels().iter().map(|px| px.alpha()).collect();
                 blur_alpha(&mut alpha, width as usize, height as usize, sigma);
                 if let Some(shadow) = shadow_pixmap(&alpha, width, height, state.shadow_color) {
@@ -3570,7 +3940,7 @@ impl NativeCanvas2D {
             }
         }
         let transform = state.transform.pre_concat(local_to_user);
-        pixmap.draw_pixmap(0, 0, cropped.as_ref(), &paint, transform, None);
+        pixmap.draw_pixmap(0, 0, cropped, &paint, transform, None);
     }
 
     /// `text` measured at the origin (see [`Self::measure_text`]).
@@ -4511,6 +4881,162 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    /// The glyph cache keeps at most `GLYPH_CACHE_LIMIT` outlines and rasters
+    /// and evicts half when full; `clear` empties both.
+    #[test]
+    fn glyph_cache_evicts_half_at_the_limit() {
+        let font_id = font_system().db().faces().next().expect("a font face").id;
+        let outline_key = |i: usize| GlyphOutlineKey {
+            font_id,
+            weight: 400,
+            glyph_id: i as u16,
+            size_bits: i as u32,
+        };
+        let raster_key = |i: usize| GlyphRasterKey {
+            kind: GlyphRasterKind::Color,
+            font_id,
+            weight: 400,
+            glyph_id: i as u16,
+            size_bits: i as u32,
+        };
+        let mut cache = GlyphCache::default();
+        for i in 0..GLYPH_CACHE_LIMIT {
+            cache.insert_outline(outline_key(i), None);
+            cache.insert_raster(raster_key(i), None);
+        }
+        assert_eq!(cache.outlines.len(), GLYPH_CACHE_LIMIT);
+        assert_eq!(cache.rasters.len(), GLYPH_CACHE_LIMIT);
+        cache.insert_outline(outline_key(GLYPH_CACHE_LIMIT), None);
+        cache.insert_raster(raster_key(GLYPH_CACHE_LIMIT), None);
+        for len in [cache.outlines.len(), cache.rasters.len()] {
+            assert!(len <= GLYPH_CACHE_LIMIT, "bounded: {len}");
+            assert!(
+                len > GLYPH_CACHE_LIMIT / 4,
+                "half retained, not cleared: {len}"
+            );
+        }
+        assert!(cache.outlines.contains_key(&outline_key(GLYPH_CACHE_LIMIT)));
+        assert!(cache.rasters.contains_key(&raster_key(GLYPH_CACHE_LIMIT)));
+        cache.clear();
+        assert!(cache.outlines.is_empty());
+        assert!(cache.rasters.is_empty());
+    }
+
+    /// Repeated `fillText`, `strokeText`, synthetic bold, transformed color
+    /// glyph drawing and `measureText` hits reuse the same cached glyph
+    /// artifacts with bit-identical output; registering a font clears the
+    /// glyph cache.
+    #[test]
+    fn glyph_cache_hits_are_bit_identical_and_font_registration_clears_it() {
+        let render = |font: &str, text: &str, stroke: bool, scale: Option<f64>| -> Vec<u8> {
+            let mut c = canvas(320, 160, font);
+            if let Some(scale) = scale {
+                c.scale(scale, scale);
+            }
+            if stroke {
+                c.set_stroke_color("white".to_owned());
+                c.set_line_width(2.0);
+                c.stroke_text(text.to_owned(), 4.0, 100.0);
+            } else {
+                c.set_fill_color("white".to_owned());
+                c.fill_text(text.to_owned(), 4.0, 100.0);
+            }
+            c.pixmap.expect("a pixmap").data().to_vec()
+        };
+
+        clear_font_caches();
+        let fill_first = render("32px Arial", "Cache WAVE lll", false, None);
+        let outlines = GLYPH_CACHE.lock().expect("lock").outlines.len();
+        assert!(outlines > 0, "fillText cached outlines");
+        let fill_second = render("32px Arial", "Cache WAVE lll", false, None);
+        assert_eq!(fill_first, fill_second, "repeated fillText pixels");
+        assert_eq!(
+            GLYPH_CACHE.lock().expect("lock").outlines.len(),
+            outlines,
+            "the second fillText hits every cached outline"
+        );
+
+        clear_font_caches();
+        let stroke_first = render("32px Arial", "Stroke WAVE", true, None);
+        let stroke_second = render("32px Arial", "Stroke WAVE", true, None);
+        assert_eq!(stroke_first, stroke_second, "repeated strokeText pixels");
+        assert!(!GLYPH_CACHE.lock().expect("lock").outlines.is_empty());
+
+        clear_font_caches();
+        let emoji_font = "80px 'Apple Color Emoji', 'Noto Color Emoji', Arial";
+        let emoji_low = render(emoji_font, "😀", false, Some(0.75));
+        let emoji_high = render(emoji_font, "😀", false, Some(1.5));
+        assert_ne!(emoji_low, emoji_high, "the scale changes the draw");
+        let (rasters, _emoji_outlines) = {
+            let cache = GLYPH_CACHE.lock().expect("lock");
+            (cache.rasters.len(), cache.outlines.len())
+        };
+        #[cfg(target_os = "macos")]
+        assert!(
+            rasters >= 2,
+            "distinct effective pixel sizes cache separately: {rasters}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        if rasters > 0 {
+            assert!(
+                rasters >= 2,
+                "distinct effective pixel sizes cache separately: {rasters}"
+            );
+        } else {
+            assert!(
+                _emoji_outlines > 0,
+                "vector emoji fallback still caches outlines"
+            );
+        }
+        assert_eq!(
+            emoji_high,
+            render(emoji_font, "😀", false, Some(1.5)),
+            "repeated scaled color glyph pixels"
+        );
+
+        // measureText cache misses reuse the same scaled outlines and give
+        // identical metrics before and after clearing the measure cache.
+        clear_font_caches();
+        let measure = |text: &str| {
+            MEASURE_CACHE.lock().expect("lock").clear();
+            let mut c = canvas(8, 8, "32px Arial");
+            c.measure_text_values(text.to_owned())
+        };
+        let metrics_first = measure("Cache WAVE lll");
+        let outlines = GLYPH_CACHE.lock().expect("lock").outlines.len();
+        assert!(outlines > 0, "measureText cached outlines");
+        let metrics_second = measure("Cache WAVE lll");
+        assert_eq!(metrics_first, metrics_second, "repeated measureText values");
+        assert_eq!(
+            GLYPH_CACHE.lock().expect("lock").outlines.len(),
+            outlines,
+            "measureText reuses cached outlines"
+        );
+
+        // Synthetic bold uses the same cached outlines; registering a font
+        // clears both glyph cache maps.
+        let (bytes, _) =
+            system_sfnt_with_weight(|weight| weight < 600).expect("a system regular weight font");
+        NativeCanvas2D::register_font_face(
+            "Nsh Glyph Cache Fake Bold Test".to_owned(),
+            bytes,
+            400,
+            400,
+        )
+        .expect("single-weight face loads");
+        {
+            let cache = GLYPH_CACHE.lock().expect("lock");
+            assert!(
+                cache.outlines.is_empty() && cache.rasters.is_empty(),
+                "registering a font clears the glyph cache"
+            );
+        }
+        let bold_font = "700 32px \"Nsh Glyph Cache Fake Bold Test\"";
+        let bold_first = render(bold_font, "Bold WAVE", false, None);
+        let bold_second = render(bold_font, "Bold WAVE", false, None);
+        assert_eq!(bold_first, bold_second, "repeated synthetic bold pixels");
     }
 
     // --- Drawing -------------------------------------------------------------------------------
@@ -5741,6 +6267,63 @@ mod tests {
                 .iter()
                 .all(|px| *px == [0, 0, 0, 0])
         );
+    }
+
+    /// `drawImageBitmap` premultiplies only the tight source region its
+    /// clipped sub-rectangle needs: whole, fractional, out-of-bounds and
+    /// transformed draws are bit-identical to drawing the same straight
+    /// pixels through a full premultiplied canvas pixmap, shadows included.
+    #[test]
+    fn draw_image_bitmap_crops_bit_identically_to_a_full_pixmap() {
+        let (w, h) = (6u32, 5u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (x * 41 + y * 7) as u8;
+                let g = (y * 53 + x * 11) as u8;
+                let b = ((x + y) * 29 + 13) as u8;
+                let a = [0u8, 64, 128, 200, 255][(x as usize + y as usize) % 5];
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        let bitmap = NativeImageBitmap::from_rgba(w, h, rgba.clone()).expect("a bitmap");
+        let mut reference = NativeCanvas2D::new(w, h);
+        reference.put_image_data(0.0, 0.0, w, h, rgba);
+
+        let cases: [[f64; 8]; 5] = [
+            [1.0, 1.0, 3.0, 2.0, 0.0, 0.0, 9.0, 6.0],
+            [-1.5, -0.5, 4.0, 3.0, 1.0, 1.0, 7.0, 5.0],
+            [3.0, 2.0, 10.0, 10.0, 0.0, 0.0, 8.0, 8.0],
+            [0.5, 0.25, 3.75, 2.5, 1.25, 0.75, 6.5, 4.25],
+            [0.0, 0.0, 6.0, 5.0, 0.0, 0.0, 6.0, 5.0],
+        ];
+        for &[sx, sy, sw, sh, dx, dy, dw, dh] in &cases {
+            for transform in [false, true] {
+                for shadow in [false, true] {
+                    let setup = |canvas: &mut NativeCanvas2D| {
+                        if transform {
+                            canvas.translate(1.5, 0.75);
+                            canvas.scale(1.25, 0.8);
+                        }
+                        if shadow {
+                            canvas.set_shadow("blue".to_owned(), 2.0, 1.5, 1.0);
+                        }
+                    };
+                    let mut from_bitmap = NativeCanvas2D::new(32, 32);
+                    setup(&mut from_bitmap);
+                    from_bitmap.draw_image_bitmap(&bitmap, sx, sy, sw, sh, dx, dy, dw, dh);
+                    let mut from_canvas = NativeCanvas2D::new(32, 32);
+                    setup(&mut from_canvas);
+                    from_canvas.draw_canvas_2d(&reference, sx, sy, sw, sh, dx, dy, dw, dh);
+                    let a = from_bitmap.pixmap.as_ref().expect("a pixmap").data();
+                    let b = from_canvas.pixmap.as_ref().expect("a pixmap").data();
+                    assert_eq!(
+                        a, b,
+                        "crop ({sx}, {sy}, {sw}, {sh}) -> ({dx}, {dy}, {dw}, {dh}), transform {transform}, shadow {shadow}"
+                    );
+                }
+            }
+        }
     }
 
     /// `strokeRect`, the current path (`beginPath` .. `fill`/`stroke`) and
