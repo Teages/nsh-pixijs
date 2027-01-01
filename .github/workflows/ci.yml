@@ -41,7 +41,10 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test -- --test-threads=1
       - run: cargo check --target wasm32-unknown-unknown
-      - run: nsh compat check
+      - name: Check native API compatibility
+        env:
+          STRICT_COMPAT: ${{ startsWith(github.head_ref, 'release/v') }}
+        run: bash scripts/compat-check.sh
 
   lint:
     runs-on: ubuntu-latest
