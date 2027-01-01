@@ -50,111 +50,58 @@ pub(crate) fn encode(device: &WgpuDevice, ops_json: &str) -> Result<wgpu::Comman
                 source_offset,
                 destination_offset,
             } => {
-                let source_buffer = device.buffer(source)?;
-                let destination_buffer = device.buffer(destination)?;
-                if size == 0 {
-                    return Err("copyBufferToBuffer: size is at least 1 byte".to_owned());
-                }
-                if !size.is_multiple_of(4) {
-                    return Err(format!(
-                        "copyBufferToBuffer: size {size} is not a multiple of 4 bytes"
-                    ));
-                }
-                if !source_offset.is_multiple_of(4) {
-                    return Err(format!(
-                        "copyBufferToBuffer: sourceOffset {source_offset} is not a multiple of 4 bytes"
-                    ));
-                }
-                if !destination_offset.is_multiple_of(4) {
-                    return Err(format!(
-                        "copyBufferToBuffer: destinationOffset {destination_offset} is not a multiple of 4 bytes"
-                    ));
-                }
-                let source_end = source_offset.checked_add(size).ok_or_else(|| {
-                    format!(
-                        "copyBufferToBuffer: sourceOffset {source_offset} plus size {size} overflows"
-                    )
-                })?;
-                if source_end > source_buffer.size() {
-                    return Err(format!(
-                        "copyBufferToBuffer: sourceOffset {source_offset} plus size {size} runs past the end of buffer {source} ({} bytes)",
-                        source_buffer.size()
-                    ));
-                }
-                let destination_end = destination_offset.checked_add(size).ok_or_else(|| {
-                    format!(
-                        "copyBufferToBuffer: destinationOffset {destination_offset} plus size {size} overflows"
-                    )
-                })?;
-                if destination_end > destination_buffer.size() {
-                    return Err(format!(
-                        "copyBufferToBuffer: destinationOffset {destination_offset} plus size {size} runs past the end of buffer {destination} ({} bytes)",
-                        destination_buffer.size()
-                    ));
-                }
-                encoder.copy_buffer_to_buffer(
-                    source_buffer.as_ref(),
-                    source_offset,
-                    destination_buffer.as_ref(),
-                    destination_offset,
+                record_copy_buffer_to_buffer(
+                    device,
+                    &mut encoder,
+                    source,
+                    destination,
                     size,
-                );
+                    source_offset,
+                    destination_offset,
+                )?;
             }
             EncoderOp::CopyBufferToTexture {
                 source,
                 destination,
                 copy_size,
             } => {
-                let size = copy_extent("copyBufferToTexture", copy_size)?;
-                let source_buffer = device.buffer(source.buffer)?;
-                let destination_info = copy_texture_info(
+                let destination = CopyTextureRef::from_convert(&destination);
+                record_copy_buffer_to_texture(
                     device,
+                    &mut encoder,
+                    &source,
                     &destination,
-                    size,
-                    "copyBufferToTexture destination",
+                    copy_size,
                 )?;
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: source_buffer.as_ref(),
-                        layout: source.layout(),
-                    },
-                    destination_info,
-                    size,
-                );
             }
             EncoderOp::CopyTextureToBuffer {
                 source,
                 destination,
                 copy_size,
             } => {
-                let size = copy_extent("copyTextureToBuffer", copy_size)?;
-                let source_info =
-                    copy_texture_info(device, &source, size, "copyTextureToBuffer source")?;
-                let destination_buffer = device.buffer(destination.buffer)?;
-                encoder.copy_texture_to_buffer(
-                    source_info,
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: destination_buffer.as_ref(),
-                        layout: destination.layout(),
-                    },
-                    size,
-                );
+                let source = CopyTextureRef::from_convert(&source);
+                record_copy_texture_to_buffer(
+                    device,
+                    &mut encoder,
+                    &source,
+                    &destination,
+                    copy_size,
+                )?;
             }
             EncoderOp::CopyTextureToTexture {
                 source,
                 destination,
                 copy_size,
             } => {
-                let size = copy_extent("copyTextureToTexture", copy_size)?;
-                let source_info =
-                    copy_texture_info(device, &source, size, "copyTextureToTexture source")?;
-                let destination_info = copy_texture_info(
+                let source = CopyTextureRef::from_convert(&source);
+                let destination = CopyTextureRef::from_convert(&destination);
+                record_copy_texture_to_texture(
                     device,
+                    &mut encoder,
+                    &source,
                     &destination,
-                    size,
-                    "copyTextureToTexture destination",
+                    copy_size,
                 )?;
-                encoder.copy_texture_to_texture(source_info, destination_info, size);
             }
         }
     }
@@ -169,6 +116,18 @@ pub(crate) fn bundle(
     ops_json: &str,
 ) -> Result<wgpu::RenderBundle, String> {
     let ops: Vec<PassOp> = convert::parse("finishRenderBundle", ops_json)?;
+    bundle_with(device, desc, |device, encoder| {
+        record_pass_ops(device, encoder, &ops, true)
+    })
+}
+
+/// Makes a render bundle encoder from `desc`, records ops with `record_ops`,
+/// and finishes it.
+pub(super) fn bundle_with<'a>(
+    device: &'a WgpuDevice,
+    desc: &convert::RenderBundleEncoderDesc,
+    record_ops: impl FnOnce(&'a WgpuDevice, &mut wgpu::RenderBundleEncoder<'a>) -> Result<(), String>,
+) -> Result<wgpu::RenderBundle, String> {
     let color_formats = desc
         .color_formats
         .iter()
@@ -195,10 +154,154 @@ pub(crate) fn bundle(
                 sample_count: desc.sample_count,
                 multiview: None,
             });
-    record_pass_ops(device, &mut encoder, &ops, true)?;
+    record_ops(device, &mut encoder)?;
     Ok(encoder.finish(&wgpu::RenderBundleDescriptor {
         label: desc.label.as_deref(),
     }))
+}
+
+/// A texture copy destination/source as the shared copy helpers read it.
+pub(super) struct CopyTextureRef<'a> {
+    pub(super) texture: u32,
+    pub(super) mip_level: u32,
+    pub(super) origin: convert::Origin,
+    pub(super) aspect: Option<&'a str>,
+}
+
+impl<'a> CopyTextureRef<'a> {
+    fn from_convert(copy: &'a convert::ImageCopyTexture) -> Self {
+        Self {
+            texture: copy.texture,
+            mip_level: copy.mip_level,
+            origin: copy.origin.clone(),
+            aspect: copy.aspect.as_deref(),
+        }
+    }
+}
+
+/// Records `copyBufferToBuffer`, shared by the JSON and binary encoders.
+pub(super) fn record_copy_buffer_to_buffer(
+    device: &WgpuDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    source: u32,
+    destination: u32,
+    size: u64,
+    source_offset: u64,
+    destination_offset: u64,
+) -> Result<(), String> {
+    let source_buffer = device.buffer(source)?;
+    let destination_buffer = device.buffer(destination)?;
+    if size == 0 {
+        return Err("copyBufferToBuffer: size is at least 1 byte".to_owned());
+    }
+    if !size.is_multiple_of(4) {
+        return Err(format!(
+            "copyBufferToBuffer: size {size} is not a multiple of 4 bytes"
+        ));
+    }
+    if !source_offset.is_multiple_of(4) {
+        return Err(format!(
+            "copyBufferToBuffer: sourceOffset {source_offset} is not a multiple of 4 bytes"
+        ));
+    }
+    if !destination_offset.is_multiple_of(4) {
+        return Err(format!(
+            "copyBufferToBuffer: destinationOffset {destination_offset} is not a multiple of 4 bytes"
+        ));
+    }
+    let source_end = source_offset.checked_add(size).ok_or_else(|| {
+        format!("copyBufferToBuffer: sourceOffset {source_offset} plus size {size} overflows")
+    })?;
+    if source_end > source_buffer.size() {
+        return Err(format!(
+            "copyBufferToBuffer: sourceOffset {source_offset} plus size {size} runs past the end of buffer {source} ({} bytes)",
+            source_buffer.size()
+        ));
+    }
+    let destination_end = destination_offset.checked_add(size).ok_or_else(|| {
+        format!(
+            "copyBufferToBuffer: destinationOffset {destination_offset} plus size {size} overflows"
+        )
+    })?;
+    if destination_end > destination_buffer.size() {
+        return Err(format!(
+            "copyBufferToBuffer: destinationOffset {destination_offset} plus size {size} runs past the end of buffer {destination} ({} bytes)",
+            destination_buffer.size()
+        ));
+    }
+    encoder.copy_buffer_to_buffer(
+        source_buffer.as_ref(),
+        source_offset,
+        destination_buffer.as_ref(),
+        destination_offset,
+        size,
+    );
+    Ok(())
+}
+
+/// Records `copyBufferToTexture`, shared by the JSON and binary encoders.
+pub(super) fn record_copy_buffer_to_texture(
+    device: &WgpuDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    source: &convert::ImageCopyBuffer,
+    destination: &CopyTextureRef<'_>,
+    copy_size: convert::Extent,
+) -> Result<(), String> {
+    let size = copy_extent("copyBufferToTexture", copy_size)?;
+    let source_buffer = device.buffer(source.buffer)?;
+    let destination_info =
+        copy_texture_info(device, destination, size, "copyBufferToTexture destination")?;
+    encoder.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: source_buffer.as_ref(),
+            layout: source.layout(),
+        },
+        destination_info,
+        size,
+    );
+    Ok(())
+}
+
+/// Records `copyTextureToBuffer`, shared by the JSON and binary encoders.
+pub(super) fn record_copy_texture_to_buffer(
+    device: &WgpuDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    source: &CopyTextureRef<'_>,
+    destination: &convert::ImageCopyBuffer,
+    copy_size: convert::Extent,
+) -> Result<(), String> {
+    let size = copy_extent("copyTextureToBuffer", copy_size)?;
+    let source_info = copy_texture_info(device, source, size, "copyTextureToBuffer source")?;
+    let destination_buffer = device.buffer(destination.buffer)?;
+    encoder.copy_texture_to_buffer(
+        source_info,
+        wgpu::TexelCopyBufferInfo {
+            buffer: destination_buffer.as_ref(),
+            layout: destination.layout(),
+        },
+        size,
+    );
+    Ok(())
+}
+
+/// Records `copyTextureToTexture`, shared by the JSON and binary encoders.
+pub(super) fn record_copy_texture_to_texture(
+    device: &WgpuDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    source: &CopyTextureRef<'_>,
+    destination: &CopyTextureRef<'_>,
+    copy_size: convert::Extent,
+) -> Result<(), String> {
+    let size = copy_extent("copyTextureToTexture", copy_size)?;
+    let source_info = copy_texture_info(device, source, size, "copyTextureToTexture source")?;
+    let destination_info = copy_texture_info(
+        device,
+        destination,
+        size,
+        "copyTextureToTexture destination",
+    )?;
+    encoder.copy_texture_to_texture(source_info, destination_info, size);
+    Ok(())
 }
 
 // --- The JSON shapes -------------------------------------------------------------------------
@@ -417,7 +520,7 @@ enum EncoderOp {
 // --- Recording --------------------------------------------------------------------------------
 
 /// The pass commands both a render pass and a render bundle encoder record.
-trait PassCommands<'a> {
+pub(super) trait PassCommands<'a> {
     fn set_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline);
     fn set_bind_group(&mut self, index: u32, bind_group: &wgpu::BindGroup, offsets: &[u32]);
     fn set_vertex_buffer(&mut self, slot: u32, buffer: &'a wgpu::Buffer, range: Range<u64>);
@@ -427,7 +530,15 @@ trait PassCommands<'a> {
         range: Range<u64>,
         format: wgpu::IndexFormat,
     );
-    fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32) -> Result<(), String>;
+    fn set_viewport(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> Result<(), String>;
     fn set_scissor_rect(&mut self, x: u32, y: u32, width: u32, height: u32) -> Result<(), String>;
     fn set_stencil_reference(&mut self, reference: u32) -> Result<(), String>;
     fn set_blend_constant(&mut self, color: wgpu::Color) -> Result<(), String>;
@@ -460,8 +571,21 @@ impl<'a> PassCommands<'a> for wgpu::RenderPass<'_> {
         self.set_index_buffer(buffer.slice(range), format);
     }
 
-    fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32) -> Result<(), String> {
-        self.set_viewport(x, y, width, height, 0.0, 1.0);
+    fn set_viewport(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        min_depth: f32,
+        max_depth: f32,
+    ) -> Result<(), String> {
+        if min_depth != 0.0 || max_depth != 1.0 {
+            return Err(format!(
+                "setViewport: depth bounds other than 0..1 are not supported (got {min_depth}..{max_depth})"
+            ));
+        }
+        self.set_viewport(x, y, width, height, min_depth, max_depth);
         Ok(())
     }
 
@@ -526,7 +650,15 @@ impl<'a> PassCommands<'a> for wgpu::RenderBundleEncoder<'a> {
         self.set_index_buffer(slice, format);
     }
 
-    fn set_viewport(&mut self, _x: f32, _y: f32, _width: f32, _height: f32) -> Result<(), String> {
+    fn set_viewport(
+        &mut self,
+        _x: f32,
+        _y: f32,
+        _width: f32,
+        _height: f32,
+        _min_depth: f32,
+        _max_depth: f32,
+    ) -> Result<(), String> {
         Err("setViewport is not recorded into a render bundle: wgpu has no set_viewport on its render bundle encoder".to_owned())
     }
 
@@ -570,7 +702,7 @@ impl<'a> PassCommands<'a> for wgpu::RenderBundleEncoder<'a> {
 }
 
 /// A color attachment resolved to `wgpu`'s views and operations.
-struct ResolvedColorAttachment {
+pub(super) struct ResolvedColorAttachment {
     view: Arc<wgpu::TextureView>,
     resolve_target: Option<Arc<wgpu::TextureView>>,
     depth_slice: Option<u32>,
@@ -578,7 +710,7 @@ struct ResolvedColorAttachment {
 }
 
 /// A depth-stencil attachment resolved to `wgpu`'s view and operations.
-struct ResolvedDepthAttachment {
+pub(super) struct ResolvedDepthAttachment {
     view: Arc<wgpu::TextureView>,
     depth_ops: Option<wgpu::Operations<f32>>,
     stencil_ops: Option<wgpu::Operations<u32>>,
@@ -623,6 +755,257 @@ fn buffer_range(
     Ok(offset..end)
 }
 
+/// Resolves a color attachment, shared by the JSON and binary encoders.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_color_attachment(
+    device: &WgpuDevice,
+    index: usize,
+    view_id: u32,
+    resolve_target_id: Option<u32>,
+    load_op: Option<&str>,
+    store_op: Option<&str>,
+    depth_slice: Option<u32>,
+    clear_value: convert::Color,
+) -> Result<ResolvedColorAttachment, String> {
+    let view = Arc::clone(&device.view(view_id)?.raw);
+    let resolve_target = resolve_target_id
+        .map(|id| device.view(id).map(|view| Arc::clone(&view.raw)))
+        .transpose()?;
+    let load = load_op.ok_or_else(|| format!("color attachment {index}: loadOp is required"))?;
+    let store = store_op.ok_or_else(|| format!("color attachment {index}: storeOp is required"))?;
+    let load = convert::load_op(load).map_err(|e| format!("color attachment {index}: {e}"))?;
+    let store = convert::store_op(store).map_err(|e| format!("color attachment {index}: {e}"))?;
+    let clear = clear_value
+        .to_wgpu()
+        .map_err(|e| format!("color attachment {index}: {e}"))?;
+    Ok(ResolvedColorAttachment {
+        view,
+        resolve_target,
+        depth_slice,
+        ops: wgpu::Operations {
+            load: convert::load_op_wgpu(load, clear),
+            store,
+        },
+    })
+}
+
+/// Resolves a depth-stencil attachment, shared by the JSON and binary encoders.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_depth_attachment(
+    device: &WgpuDevice,
+    view_id: u32,
+    depth_load_op: Option<&str>,
+    depth_store_op: Option<&str>,
+    depth_clear_value: f32,
+    depth_read_only: bool,
+    stencil_load_op: Option<&str>,
+    stencil_store_op: Option<&str>,
+    stencil_clear_value: u32,
+    stencil_read_only: bool,
+) -> Result<ResolvedDepthAttachment, String> {
+    let view_res = device.view(view_id)?;
+    let format = view_res.format;
+    let view = Arc::clone(&view_res.raw);
+    // wgpu spells a read-only attachment as `None` operations (the
+    // channel is sampled in the pass, never written).
+    let depth_ops = if !format.has_depth_aspect() || depth_read_only {
+        None
+    } else {
+        let load = depth_load_op.ok_or("depth-stencil attachment: depthLoadOp is required")?;
+        let store = depth_store_op.ok_or("depth-stencil attachment: depthStoreOp is required")?;
+        Some(wgpu::Operations {
+            load: convert::load_op_wgpu(convert::load_op(load)?, depth_clear_value),
+            store: convert::store_op(store)?,
+        })
+    };
+    let stencil_ops = if !format.has_stencil_aspect() || stencil_read_only {
+        None
+    } else {
+        let load = stencil_load_op.ok_or("depth-stencil attachment: stencilLoadOp is required")?;
+        let store =
+            stencil_store_op.ok_or("depth-stencil attachment: stencilStoreOp is required")?;
+        Some(wgpu::Operations {
+            load: convert::load_op_wgpu(convert::load_op(load)?, stencil_clear_value),
+            store: convert::store_op(store)?,
+        })
+    };
+    Ok(ResolvedDepthAttachment {
+        view,
+        depth_ops,
+        stencil_ops,
+    })
+}
+
+pub(super) fn record_pass_set_viewport<'a>(
+    pass: &mut impl PassCommands<'a>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    min_depth: f32,
+    max_depth: f32,
+) -> Result<(), String> {
+    pass.set_viewport(x, y, width, height, min_depth, max_depth)
+}
+
+pub(super) fn record_pass_set_scissor_rect<'a>(
+    pass: &mut impl PassCommands<'a>,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    pass.set_scissor_rect(x, y, width, height)
+}
+
+pub(super) fn record_pass_set_stencil_reference<'a>(
+    pass: &mut impl PassCommands<'a>,
+    reference: u32,
+) -> Result<(), String> {
+    pass.set_stencil_reference(reference)
+}
+
+pub(super) fn record_pass_set_blend_constant<'a>(
+    pass: &mut impl PassCommands<'a>,
+    color: convert::Color,
+) -> Result<(), String> {
+    pass.set_blend_constant(color.to_wgpu()?)?;
+    Ok(())
+}
+
+pub(super) fn record_pass_set_pipeline<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    pipeline: u32,
+) -> Result<(), String> {
+    let pipeline = device.render_pipeline(pipeline)?;
+    pass.set_pipeline(pipeline.as_ref());
+    Ok(())
+}
+
+pub(super) fn record_pass_set_vertex_buffer<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    slot: u32,
+    buffer: u32,
+    offset: u64,
+    size: Option<u64>,
+) -> Result<(), String> {
+    let handle = device.buffer(buffer)?;
+    let range = buffer_range("setVertexBuffer", buffer, handle, offset, size)?;
+    pass.set_vertex_buffer(slot, handle.as_ref(), range);
+    Ok(())
+}
+
+pub(super) fn record_pass_set_index_buffer<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    buffer: u32,
+    format: wgpu::IndexFormat,
+    offset: u64,
+    size: Option<u64>,
+) -> Result<(), String> {
+    let handle = device.buffer(buffer)?;
+    let range = buffer_range("setIndexBuffer", buffer, handle, offset, size)?;
+    pass.set_index_buffer(handle.as_ref(), range, format);
+    Ok(())
+}
+
+pub(super) fn record_pass_set_bind_group<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    index: u32,
+    bind_group: u32,
+    dynamic_offsets: &[u32],
+) -> Result<(), String> {
+    let bind_group = device.bind_group(bind_group)?;
+    pass.set_bind_group(index, bind_group.as_ref(), dynamic_offsets);
+    Ok(())
+}
+
+pub(super) fn record_pass_draw<'a>(
+    pass: &mut impl PassCommands<'a>,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) -> Result<(), String> {
+    let vertices_end = first_vertex.checked_add(vertex_count).ok_or_else(|| {
+        format!("draw: firstVertex {first_vertex} plus vertexCount {vertex_count} overflows")
+    })?;
+    let instances_end = first_instance.checked_add(instance_count).ok_or_else(|| {
+        format!(
+            "draw: firstInstance {first_instance} plus instanceCount {instance_count} overflows"
+        )
+    })?;
+    pass.draw(first_vertex..vertices_end, first_instance..instances_end);
+    Ok(())
+}
+
+pub(super) fn record_pass_draw_indexed<'a>(
+    pass: &mut impl PassCommands<'a>,
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+) -> Result<(), String> {
+    let indices_end = first_index.checked_add(index_count).ok_or_else(|| {
+        format!("drawIndexed: firstIndex {first_index} plus indexCount {index_count} overflows")
+    })?;
+    let instances_end = first_instance.checked_add(instance_count).ok_or_else(|| {
+        format!(
+            "drawIndexed: firstInstance {first_instance} plus instanceCount {instance_count} overflows"
+        )
+    })?;
+    pass.draw_indexed(
+        first_index..indices_end,
+        base_vertex,
+        first_instance..instances_end,
+    );
+    Ok(())
+}
+
+pub(super) fn record_pass_draw_indirect<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    indirect_buffer: u32,
+    indirect_offset: u64,
+) -> Result<(), String> {
+    let buffer = device.buffer(indirect_buffer)?;
+    pass.draw_indirect(buffer.as_ref(), indirect_offset);
+    Ok(())
+}
+
+pub(super) fn record_pass_draw_indexed_indirect<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    indirect_buffer: u32,
+    indirect_offset: u64,
+) -> Result<(), String> {
+    let buffer = device.buffer(indirect_buffer)?;
+    pass.draw_indexed_indirect(buffer.as_ref(), indirect_offset);
+    Ok(())
+}
+
+pub(super) fn record_pass_execute_bundles<'a>(
+    device: &'a WgpuDevice,
+    pass: &mut impl PassCommands<'a>,
+    bundles: &[u32],
+    in_bundle: bool,
+) -> Result<(), String> {
+    if in_bundle {
+        return Err("executeBundles is not recorded into a render bundle".to_owned());
+    }
+    let bundles = bundles
+        .iter()
+        .map(|id| device.bundle(*id).map(Arc::clone))
+        .collect::<Result<Vec<_>, String>>()?;
+    let refs = bundles.iter().map(Arc::as_ref).collect::<Vec<_>>();
+    pass.execute_bundles(&refs)?;
+    Ok(())
+}
+
 /// Records `ops` on a render pass or render bundle encoder.
 fn record_pass_ops<'a>(
     device: &'a WgpuDevice,
@@ -637,22 +1020,21 @@ fn record_pass_ops<'a>(
                 y,
                 width,
                 height,
-            } => pass.set_viewport(*x, *y, *width, *height)?,
+            } => record_pass_set_viewport(pass, *x, *y, *width, *height, 0.0, 1.0)?,
             PassOp::SetScissorRect {
                 x,
                 y,
                 width,
                 height,
-            } => pass.set_scissor_rect(*x, *y, *width, *height)?,
+            } => record_pass_set_scissor_rect(pass, *x, *y, *width, *height)?,
             PassOp::SetStencilReference { reference } => {
-                pass.set_stencil_reference(*reference)?;
+                record_pass_set_stencil_reference(pass, *reference)?;
             }
             PassOp::SetBlendConstant { color } => {
-                pass.set_blend_constant(color.clone().to_wgpu()?)?;
+                record_pass_set_blend_constant(pass, color.clone())?;
             }
             PassOp::SetPipeline { pipeline } => {
-                let pipeline = device.render_pipeline(*pipeline)?;
-                pass.set_pipeline(pipeline.as_ref());
+                record_pass_set_pipeline(device, pass, *pipeline)?;
             }
             PassOp::SetVertexBuffer {
                 slot,
@@ -660,9 +1042,7 @@ fn record_pass_ops<'a>(
                 offset,
                 size,
             } => {
-                let handle = device.buffer(*buffer)?;
-                let range = buffer_range("setVertexBuffer", *buffer, handle, *offset, *size)?;
-                pass.set_vertex_buffer(*slot, handle.as_ref(), range);
+                record_pass_set_vertex_buffer(device, pass, *slot, *buffer, *offset, *size)?;
             }
             PassOp::SetIndexBuffer {
                 buffer,
@@ -670,18 +1050,15 @@ fn record_pass_ops<'a>(
                 offset,
                 size,
             } => {
-                let handle = device.buffer(*buffer)?;
-                let range = buffer_range("setIndexBuffer", *buffer, handle, *offset, *size)?;
                 let format = convert::index_format(format)?;
-                pass.set_index_buffer(handle.as_ref(), range, format);
+                record_pass_set_index_buffer(device, pass, *buffer, format, *offset, *size)?;
             }
             PassOp::SetBindGroup {
                 index,
                 bind_group,
                 dynamic_offsets,
             } => {
-                let bind_group = device.bind_group(*bind_group)?;
-                pass.set_bind_group(*index, bind_group.as_ref(), dynamic_offsets);
+                record_pass_set_bind_group(device, pass, *index, *bind_group, dynamic_offsets)?;
             }
             PassOp::Draw {
                 vertex_count,
@@ -689,20 +1066,13 @@ fn record_pass_ops<'a>(
                 first_vertex,
                 first_instance,
             } => {
-                let vertices_end = first_vertex.checked_add(*vertex_count).ok_or_else(|| {
-                    format!(
-                        "draw: firstVertex {first_vertex} plus vertexCount {vertex_count} overflows"
-                    )
-                })?;
-                let instances_end =
-                    first_instance
-                        .checked_add(*instance_count)
-                        .ok_or_else(|| {
-                            format!(
-                                "draw: firstInstance {first_instance} plus instanceCount {instance_count} overflows"
-                            )
-                        })?;
-                pass.draw(*first_vertex..vertices_end, *first_instance..instances_end);
+                record_pass_draw(
+                    pass,
+                    *vertex_count,
+                    *instance_count,
+                    *first_vertex,
+                    *first_instance,
+                )?;
             }
             PassOp::DrawIndexed {
                 index_count,
@@ -711,156 +1081,49 @@ fn record_pass_ops<'a>(
                 base_vertex,
                 first_instance,
             } => {
-                let indices_end = first_index.checked_add(*index_count).ok_or_else(|| {
-                    format!(
-                        "drawIndexed: firstIndex {first_index} plus indexCount {index_count} overflows"
-                    )
-                })?;
-                let instances_end =
-                    first_instance
-                        .checked_add(*instance_count)
-                        .ok_or_else(|| {
-                            format!(
-                                "drawIndexed: firstInstance {first_instance} plus instanceCount {instance_count} overflows"
-                            )
-                        })?;
-                pass.draw_indexed(
-                    *first_index..indices_end,
+                record_pass_draw_indexed(
+                    pass,
+                    *index_count,
+                    *instance_count,
+                    *first_index,
                     *base_vertex,
-                    *first_instance..instances_end,
-                );
+                    *first_instance,
+                )?;
             }
             PassOp::DrawIndirect {
                 indirect_buffer,
                 indirect_offset,
             } => {
-                let buffer = device.buffer(*indirect_buffer)?;
-                pass.draw_indirect(buffer.as_ref(), *indirect_offset);
+                record_pass_draw_indirect(device, pass, *indirect_buffer, *indirect_offset)?;
             }
             PassOp::DrawIndexedIndirect {
                 indirect_buffer,
                 indirect_offset,
             } => {
-                let buffer = device.buffer(*indirect_buffer)?;
-                pass.draw_indexed_indirect(buffer.as_ref(), *indirect_offset);
+                record_pass_draw_indexed_indirect(
+                    device,
+                    pass,
+                    *indirect_buffer,
+                    *indirect_offset,
+                )?;
             }
             PassOp::ExecuteBundles { bundles } => {
-                if in_bundle {
-                    return Err("executeBundles is not recorded into a render bundle".to_owned());
-                }
-                let bundles = bundles
-                    .iter()
-                    .map(|id| device.bundle(*id).map(Arc::clone))
-                    .collect::<Result<Vec<_>, String>>()?;
-                let refs = bundles.iter().map(Arc::as_ref).collect::<Vec<_>>();
-                pass.execute_bundles(&refs)?;
+                record_pass_execute_bundles(device, pass, bundles, in_bundle)?;
             }
         }
     }
     Ok(())
 }
 
-/// Records a render pass op on `encoder`.
-fn record_render_pass(
-    device: &WgpuDevice,
+/// Begins a render pass with already-resolved attachments and records ops
+/// with `record_ops`.
+pub(super) fn record_render_pass_with(
     encoder: &mut wgpu::CommandEncoder,
     label: Option<&str>,
-    attachments: &[Option<ColorAttachment>],
-    depth: Option<&DepthAttachment>,
-    ops: &[PassOp],
+    color_attachments: Vec<Option<ResolvedColorAttachment>>,
+    depth_stencil: Option<ResolvedDepthAttachment>,
+    record_ops: impl FnOnce(&mut wgpu::RenderPass<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut color_attachments = Vec::with_capacity(attachments.len());
-    for (index, attachment) in attachments.iter().enumerate() {
-        let Some(attachment) = attachment else {
-            color_attachments.push(None);
-            continue;
-        };
-        let view = Arc::clone(&device.view(attachment.view_id)?.raw);
-        let resolve_target = attachment
-            .resolve_target_id
-            .map(|id| device.view(id).map(|view| Arc::clone(&view.raw)))
-            .transpose()?;
-        let load = attachment
-            .load_op
-            .as_deref()
-            .ok_or_else(|| format!("color attachment {index}: loadOp is required"))?;
-        let store = attachment
-            .store_op
-            .as_deref()
-            .ok_or_else(|| format!("color attachment {index}: storeOp is required"))?;
-        let load = convert::load_op(load).map_err(|e| format!("color attachment {index}: {e}"))?;
-        let store =
-            convert::store_op(store).map_err(|e| format!("color attachment {index}: {e}"))?;
-        let clear = attachment
-            .clear_value
-            .clone()
-            .to_wgpu()
-            .map_err(|e| format!("color attachment {index}: {e}"))?;
-        color_attachments.push(Some(ResolvedColorAttachment {
-            view,
-            resolve_target,
-            depth_slice: attachment.depth_slice,
-            ops: wgpu::Operations {
-                load: convert::load_op_wgpu(load, clear),
-                store,
-            },
-        }));
-    }
-
-    let depth_stencil = match depth {
-        None => None,
-        Some(attachment) => {
-            let view_res = device.view(attachment.view_id)?;
-            let format = view_res.format;
-            let view = Arc::clone(&view_res.raw);
-            // wgpu spells a read-only attachment as `None` operations (the
-            // channel is sampled in the pass, never written).
-            let depth_ops = if !format.has_depth_aspect() || attachment.depth_read_only {
-                None
-            } else {
-                let load = attachment
-                    .depth_load_op
-                    .as_deref()
-                    .ok_or("depth-stencil attachment: depthLoadOp is required")?;
-                let store = attachment
-                    .depth_store_op
-                    .as_deref()
-                    .ok_or("depth-stencil attachment: depthStoreOp is required")?;
-                Some(wgpu::Operations {
-                    load: convert::load_op_wgpu(
-                        convert::load_op(load)?,
-                        attachment.depth_clear_value,
-                    ),
-                    store: convert::store_op(store)?,
-                })
-            };
-            let stencil_ops = if !format.has_stencil_aspect() || attachment.stencil_read_only {
-                None
-            } else {
-                let load = attachment
-                    .stencil_load_op
-                    .as_deref()
-                    .ok_or("depth-stencil attachment: stencilLoadOp is required")?;
-                let store = attachment
-                    .stencil_store_op
-                    .as_deref()
-                    .ok_or("depth-stencil attachment: stencilStoreOp is required")?;
-                Some(wgpu::Operations {
-                    load: convert::load_op_wgpu(
-                        convert::load_op(load)?,
-                        attachment.stencil_clear_value,
-                    ),
-                    store: convert::store_op(store)?,
-                })
-            };
-            Some(ResolvedDepthAttachment {
-                view,
-                depth_ops,
-                stencil_ops,
-            })
-        }
-    };
-
     let color_refs = color_attachments
         .iter()
         .map(|attachment| {
@@ -888,48 +1151,158 @@ fn record_render_pass(
         depth_stencil_attachment: depth_ref,
         ..Default::default()
     });
-    record_pass_ops(device, &mut pass, ops, false)?;
+    record_ops(&mut pass)?;
     drop(pass);
     Ok(())
 }
 
-/// Records a compute pass op on `encoder`.
+/// Records a render pass op on `encoder` (JSON path).
+fn record_render_pass(
+    device: &WgpuDevice,
+    encoder: &mut wgpu::CommandEncoder,
+    label: Option<&str>,
+    attachments: &[Option<ColorAttachment>],
+    depth: Option<&DepthAttachment>,
+    ops: &[PassOp],
+) -> Result<(), String> {
+    let mut color_attachments = Vec::with_capacity(attachments.len());
+    for (index, attachment) in attachments.iter().enumerate() {
+        let Some(attachment) = attachment else {
+            color_attachments.push(None);
+            continue;
+        };
+        color_attachments.push(Some(resolve_color_attachment(
+            device,
+            index,
+            attachment.view_id,
+            attachment.resolve_target_id,
+            attachment.load_op.as_deref(),
+            attachment.store_op.as_deref(),
+            attachment.depth_slice,
+            attachment.clear_value.clone(),
+        )?));
+    }
+    let depth_stencil = match depth {
+        None => None,
+        Some(attachment) => Some(resolve_depth_attachment(
+            device,
+            attachment.view_id,
+            attachment.depth_load_op.as_deref(),
+            attachment.depth_store_op.as_deref(),
+            attachment.depth_clear_value,
+            attachment.depth_read_only,
+            attachment.stencil_load_op.as_deref(),
+            attachment.stencil_store_op.as_deref(),
+            attachment.stencil_clear_value,
+            attachment.stencil_read_only,
+        )?),
+    };
+    record_render_pass_with(encoder, label, color_attachments, depth_stencil, |pass| {
+        record_pass_ops(device, pass, ops, false)
+    })
+}
+
+pub(super) fn record_compute_set_pipeline(
+    device: &WgpuDevice,
+    pass: &mut wgpu::ComputePass<'_>,
+    pipeline: u32,
+) -> Result<(), String> {
+    let pipeline = device.compute_pipeline(pipeline)?;
+    pass.set_pipeline(pipeline.as_ref());
+    Ok(())
+}
+
+pub(super) fn record_compute_set_bind_group(
+    device: &WgpuDevice,
+    pass: &mut wgpu::ComputePass<'_>,
+    index: u32,
+    bind_group: u32,
+    dynamic_offsets: &[u32],
+) -> Result<(), String> {
+    let bind_group = device.bind_group(bind_group)?;
+    pass.set_bind_group(index, bind_group.as_ref(), dynamic_offsets);
+    Ok(())
+}
+
+pub(super) fn record_compute_dispatch_workgroups(
+    pass: &mut wgpu::ComputePass<'_>,
+    x: u32,
+    y: u32,
+    z: u32,
+) {
+    pass.dispatch_workgroups(x, y, z);
+}
+
+pub(super) fn record_compute_dispatch_workgroups_indirect(
+    device: &WgpuDevice,
+    pass: &mut wgpu::ComputePass<'_>,
+    indirect_buffer: u32,
+    indirect_offset: u64,
+) -> Result<(), String> {
+    let buffer = device.buffer(indirect_buffer)?;
+    pass.dispatch_workgroups_indirect(buffer.as_ref(), indirect_offset);
+    Ok(())
+}
+
+/// Begins a compute pass and records ops with `record_ops`.
+pub(super) fn record_compute_pass_with(
+    encoder: &mut wgpu::CommandEncoder,
+    label: Option<&str>,
+    record_ops: impl FnOnce(&mut wgpu::ComputePass<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+        label,
+        ..Default::default()
+    });
+    record_ops(&mut pass)?;
+    drop(pass);
+    Ok(())
+}
+
+/// Records a compute pass op on `encoder` (JSON path).
 fn record_compute_pass(
     device: &WgpuDevice,
     encoder: &mut wgpu::CommandEncoder,
     label: Option<&str>,
     ops: &[ComputeOp],
 ) -> Result<(), String> {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label,
-        ..Default::default()
-    });
-    for op in ops {
-        match op {
-            ComputeOp::SetPipeline { pipeline } => {
-                let pipeline = device.compute_pipeline(*pipeline)?;
-                pass.set_pipeline(pipeline.as_ref());
-            }
-            ComputeOp::SetBindGroup {
-                index,
-                bind_group,
-                dynamic_offsets,
-            } => {
-                let bind_group = device.bind_group(*bind_group)?;
-                pass.set_bind_group(*index, bind_group.as_ref(), dynamic_offsets);
-            }
-            ComputeOp::DispatchWorkgroups { x, y, z } => pass.dispatch_workgroups(*x, *y, *z),
-            ComputeOp::DispatchWorkgroupsIndirect {
-                indirect_buffer,
-                indirect_offset,
-            } => {
-                let buffer = device.buffer(*indirect_buffer)?;
-                pass.dispatch_workgroups_indirect(buffer.as_ref(), *indirect_offset);
+    record_compute_pass_with(encoder, label, |pass| {
+        for op in ops {
+            match op {
+                ComputeOp::SetPipeline { pipeline } => {
+                    record_compute_set_pipeline(device, pass, *pipeline)?;
+                }
+                ComputeOp::SetBindGroup {
+                    index,
+                    bind_group,
+                    dynamic_offsets,
+                } => {
+                    record_compute_set_bind_group(
+                        device,
+                        pass,
+                        *index,
+                        *bind_group,
+                        dynamic_offsets,
+                    )?;
+                }
+                ComputeOp::DispatchWorkgroups { x, y, z } => {
+                    record_compute_dispatch_workgroups(pass, *x, *y, *z);
+                }
+                ComputeOp::DispatchWorkgroupsIndirect {
+                    indirect_buffer,
+                    indirect_offset,
+                } => {
+                    record_compute_dispatch_workgroups_indirect(
+                        device,
+                        pass,
+                        *indirect_buffer,
+                        *indirect_offset,
+                    )?;
+                }
             }
         }
-    }
-    drop(pass);
-    Ok(())
+        Ok(())
+    })
 }
 
 /// A copy extent, non-zero in every dimension.
@@ -945,7 +1318,7 @@ fn copy_extent(what: &str, extent: convert::Extent) -> Result<wgpu::Extent3d, St
 /// names for a copy of `size`.
 fn copy_texture_info<'a>(
     device: &'a WgpuDevice,
-    copy: &convert::ImageCopyTexture,
+    copy: &CopyTextureRef<'_>,
     size: wgpu::Extent3d,
     what: &str,
 ) -> Result<wgpu::TexelCopyTextureInfo<'a>, String> {
@@ -980,7 +1353,7 @@ fn copy_texture_info<'a>(
             origin.x, origin.y, origin.z, copy.mip_level, copy.texture
         ));
     }
-    let aspect = match copy.aspect.as_deref() {
+    let aspect = match copy.aspect {
         None => wgpu::TextureAspect::All,
         Some(name) => convert::aspect(name).map_err(|e| format!("{what}: {e}"))?,
     };

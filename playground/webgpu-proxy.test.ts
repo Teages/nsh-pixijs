@@ -1,6 +1,7 @@
 import type { HostGpuBackend, HostGpuDevice } from '../src/gpu/backend'
 import type { FinalizationRegistryFactory, FinalizedResource } from '../src/gpu/finalizer'
 import { expect, test } from 'nsh/test'
+import { BinaryCommandWriter } from '../src/gpu/command-stream'
 import { GPUBufferUsage, GPUColorWrite, GPUShaderStage, GPUTextureUsage } from '../src/gpu/constants'
 import { RECLAIM_FLUSH_THRESHOLD, ReclaimKind } from '../src/gpu/finalizer'
 import { createWebGPUDevice } from '../src/gpu/webgpu-proxy'
@@ -18,7 +19,7 @@ interface AcquiredSurface {
   format: GPUTextureFormat
 }
 
-function setup(registryFactory?: FinalizationRegistryFactory | null) {
+function setup(registryFactory?: FinalizationRegistryFactory | null, binary = false) {
   let nextId = 1
   const id = () => nextId++
 
@@ -47,7 +48,9 @@ function setup(registryFactory?: FinalizationRegistryFactory | null) {
     computePipelineIds: [] as number[],
     renderBundleIds: [] as number[],
     finishBundleCalls: [] as { descriptor: unknown, ops: unknown }[],
+    bundleBinaryCalls: [] as { descJson: string, descriptor: unknown, bytes: Uint8Array }[],
     encoderCalls: [] as unknown[],
+    encoderBinaryCalls: [] as Uint8Array[],
     commandBufferIds: [] as number[],
     submits: [] as { ids: number[], presentAfter: boolean }[],
     errorScopesPushed: [] as string[],
@@ -204,6 +207,26 @@ function setup(registryFactory?: FinalizationRegistryFactory | null) {
       state.commandBufferIds.push(commandId)
       return commandId
     },
+    ...(binary
+      ? {
+          finishRenderBundleBinary: (descJson: string, ops: Uint8Array) => {
+            state.bundleBinaryCalls.push({
+              descJson,
+              descriptor: JSON.parse(descJson),
+              bytes: new Uint8Array(ops),
+            })
+            const bundleId = id()
+            state.renderBundleIds.push(bundleId)
+            return bundleId
+          },
+          finishCommandEncoderBinary: (ops: Uint8Array) => {
+            state.encoderBinaryCalls.push(new Uint8Array(ops))
+            const commandId = id()
+            state.commandBufferIds.push(commandId)
+            return commandId
+          },
+        }
+      : {}),
     submit: (commandIds, presentAfter) => {
       state.submits.push({
         ids: [...commandIds],
@@ -245,6 +268,118 @@ function setup(registryFactory?: FinalizationRegistryFactory | null) {
 
   const { device } = createWebGPUDevice(host, backend, undefined, undefined, registryFactory)
   return { device, host, state, backendState }
+}
+
+function setupBinary(registryFactory?: FinalizationRegistryFactory | null) {
+  return setup(registryFactory, true)
+}
+
+class BinaryReader {
+  private readonly view: DataView
+  private at = 0
+
+  constructor(readonly bytes: Uint8Array) {
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  }
+
+  get done(): boolean {
+    return this.at === this.bytes.byteLength
+  }
+
+  private need(size: number): void {
+    if (this.at + size > this.bytes.byteLength)
+      throw new Error(`binary command stream truncated at byte ${this.at}: need ${size}`)
+  }
+
+  u8(): number {
+    this.need(1)
+    const value = this.view.getUint8(this.at)
+    this.at += 1
+    return value
+  }
+
+  u16(): number {
+    this.need(2)
+    const value = this.view.getUint16(this.at, true)
+    this.at += 2
+    return value
+  }
+
+  u32(): number {
+    this.need(4)
+    const value = this.view.getUint32(this.at, true)
+    this.at += 4
+    return value
+  }
+
+  i32(): number {
+    this.need(4)
+    const value = this.view.getInt32(this.at, true)
+    this.at += 4
+    return value
+  }
+
+  f32(): number {
+    this.need(4)
+    const value = this.view.getFloat32(this.at, true)
+    this.at += 4
+    return value
+  }
+
+  f64(): number {
+    this.need(8)
+    const value = this.view.getFloat64(this.at, true)
+    this.at += 8
+    return value
+  }
+
+  optionalU32(): number | null {
+    const present = this.u8()
+    if (present === 0)
+      return null
+    if (present !== 1)
+      throw new Error(`invalid presence byte ${present} at byte ${this.at - 1}`)
+    return this.u32()
+  }
+
+  expectU8(expected: number): void {
+    const actual = this.u8()
+    if (actual !== expected)
+      throw new Error(`expected byte 0x${expected.toString(16)}, got 0x${actual.toString(16)} at byte ${this.at - 1}`)
+  }
+}
+
+function readCopyTexture(r: BinaryReader) {
+  const texture = r.u32()
+  const mipLevel = r.u32()
+  const origin: [number, number, number] = [
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]
+  const aspect = r.u8()
+  return { texture, mipLevel, origin, aspect }
+}
+
+function readCopyBuffer(r: BinaryReader) {
+  const buffer = r.u32()
+  const offset = r.f64()
+  const bytesPerRow = r.optionalU32()
+  const rowsPerImage = r.optionalU32()
+  return {
+    buffer,
+    offset,
+    bytesPerRow,
+    rowsPerImage,
+  }
+}
+
+function readExtent(r: BinaryReader): [number, number, number] {
+  return [
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]
 }
 
 function expectCleanJson(descriptor: unknown): void {
@@ -1648,4 +1783,1041 @@ test('reclamation degrades to a no-op without FinalizationRegistry', () => {
   device.queue.submit([])
   expect(state.destroyedTextureViews).toEqual([])
   expect(state.destroyedBindGroups).toEqual([])
+})
+
+test('binary command encoder writes render, compute and copy ops to the version 1 wire stream', () => {
+  const { device, state } = setupBinary()
+  const colorTexture = device.createTexture({
+    size: { width: 640, height: 480 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const resolveTexture = device.createTexture({
+    size: { width: 640, height: 480 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const depthTexture = device.createTexture({
+    size: { width: 640, height: 480 },
+    format: 'depth24plus-stencil8',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const sourceTexture = device.createTexture({
+    size: { width: 16, height: 16 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  })
+  const destinationTexture = device.createTexture({
+    size: { width: 16, height: 16 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  })
+  const colorView = colorTexture.createView()
+  const resolveView = resolveTexture.createView()
+  const depthView = depthTexture.createView()
+  const [colorViewId, resolveViewId, depthViewId] = state.textureViewCreates.map(view => view.id) as [number, number, number]
+  const sourceTextureId = state.textureDescs[3]!.id
+  const destinationTextureId = state.textureDescs[4]!.id
+
+  const vertexBuffer = device.createBuffer({ size: 256, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX })
+  const indexBuffer = device.createBuffer({ size: 128, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX })
+  const indirectBuffer = device.createBuffer({ size: 64, usage: GPUBufferUsage.INDIRECT })
+  const [vertexBufferId, indexBufferId, indirectBufferId] = state.bufferCreates.map(buffer => buffer.id) as [number, number, number]
+
+  const shader = device.createShaderModule({ code: '@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0); }' })
+  const renderPipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs' },
+  })
+  const computePipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module: shader, entryPoint: 'cs' },
+  })
+  const renderPipelineId = state.renderPipelineDescs[0]!.id
+  const computePipelineId = state.computePipelineIds[0]!
+  const bindGroupLayout = device.createBindGroupLayout({ entries: [] })
+  const renderBindGroup = device.createBindGroup({ layout: bindGroupLayout, entries: [] })
+  const computeBindGroup = device.createBindGroup({ layout: bindGroupLayout, entries: [] })
+  const renderBindGroupId = state.bindGroupDescs[0]!.id
+  const computeBindGroupId = state.bindGroupDescs[1]!.id
+
+  const bundleOne = device.createRenderBundleEncoder({
+    colorFormats: ['rgba8unorm'],
+  })
+  bundleOne.draw(3)
+  const bundle1 = bundleOne.finish()
+  const bundleTwo = device.createRenderBundleEncoder({
+    colorFormats: ['rgba8unorm'],
+  })
+  bundleTwo.draw(6)
+  const bundle2 = bundleTwo.finish()
+  const [bundle1Id, bundle2Id] = state.renderBundleIds as [number, number]
+
+  const encoder = device.createCommandEncoder({ label: 'binary frame' })
+  const pass = encoder.beginRenderPass({
+    label: 'main pass',
+    colorAttachments: [
+      {
+        view: colorView,
+        resolveTarget: resolveView,
+        depthSlice: 1,
+        clearValue: [0.25, 0.5, 0.75],
+        loadOp: 'clear',
+        storeOp: 'store',
+      },
+      {
+        view: colorView,
+        loadOp: 'load',
+        storeOp: 'discard',
+      },
+      null,
+    ],
+    depthStencilAttachment: {
+      view: depthView,
+      depthLoadOp: 'clear',
+      depthStoreOp: 'store',
+      depthClearValue: 0.75,
+      depthReadOnly: true,
+      stencilLoadOp: 'clear',
+      stencilStoreOp: 'discard',
+      stencilClearValue: 3,
+      stencilReadOnly: false,
+    },
+  })
+  pass.setPipeline(renderPipeline)
+  pass.setBindGroup(0, renderBindGroup, [16, 32])
+  pass.setBindGroup(1, renderBindGroup, new Uint32Array([8]))
+  pass.setBindGroup(2, renderBindGroup, new Set([4]))
+  pass.setBindGroup(3, renderBindGroup)
+  pass.setVertexBuffer(0, vertexBuffer, 8, 64)
+  pass.setVertexBuffer(1, vertexBuffer)
+  pass.setIndexBuffer(indexBuffer, 'uint16', 4, 12)
+  pass.setIndexBuffer(indexBuffer, 'uint32', 8)
+  pass.setViewport(1.5, 2.5, 640, 480, 0, 1)
+  pass.setScissorRect(4, 5, 100, 200)
+  pass.setStencilReference(7)
+  pass.setBlendConstant([0.5, 0.25, 0.125])
+  pass.setBlendConstant({ r: 0.1, g: 0.2, b: 0.3, a: 0.4 })
+  pass.draw(3, 2, 1, 4)
+  pass.drawIndexed(6, 2, 1, -3, 4)
+  pass.drawIndirect(indirectBuffer, 16)
+  pass.drawIndexedIndirect(indirectBuffer, 32)
+  pass.executeBundles([bundle1, bundle2])
+  pass.end()
+
+  const secondPass = encoder.beginRenderPass({
+    colorAttachments: [
+      { view: colorView, loadOp: 'clear', storeOp: 'store' },
+    ],
+    depthStencilAttachment: {
+      view: depthView,
+      depthLoadOp: 'load',
+      depthStoreOp: 'discard',
+      depthReadOnly: false,
+      stencilLoadOp: 'load',
+      stencilStoreOp: 'store',
+      stencilReadOnly: true,
+    },
+  })
+  secondPass.end()
+
+  const computePass = encoder.beginComputePass({ label: 'compute' })
+  computePass.setPipeline(computePipeline)
+  computePass.setBindGroup(0, computeBindGroup, [4, 8])
+  computePass.setBindGroup(1, computeBindGroup)
+  computePass.dispatchWorkgroups(4, 2)
+  computePass.dispatchWorkgroups(2, 3, 5)
+  computePass.dispatchWorkgroupsIndirect(indirectBuffer, 8)
+  computePass.end()
+
+  encoder.copyBufferToBuffer(vertexBuffer, 16, indexBuffer, 32, 64)
+  encoder.copyBufferToTexture(
+    {
+      buffer: vertexBuffer,
+      offset: 12,
+      bytesPerRow: 256,
+      rowsPerImage: 2,
+    },
+    {
+      texture: destinationTexture,
+      mipLevel: 1,
+      origin: { x: 1, y: 2, z: 3 },
+      aspect: 'all',
+    },
+    { width: 16, height: 8, depthOrArrayLayers: 2 },
+  )
+  encoder.copyTextureToBuffer(
+    {
+      texture: sourceTexture,
+      mipLevel: 2,
+      origin: [4, 5],
+      aspect: 'depth-only',
+    },
+    {
+      buffer: indexBuffer,
+      offset: 64,
+      bytesPerRow: 128,
+      rowsPerImage: 4,
+    },
+    [8, 4],
+  )
+  encoder.copyTextureToTexture(
+    {
+      texture: sourceTexture,
+      mipLevel: 0,
+      origin: [1, 2, 3],
+      aspect: 'stencil-only',
+    },
+    {
+      texture: destinationTexture,
+      mipLevel: 3,
+      origin: [4, 5, 6],
+      aspect: 'all',
+    },
+    16 as unknown as GPUExtent3D,
+  )
+  const command = encoder.finish({ label: 'binary command' })
+  expect(command.label).toBe('binary command')
+  expect(state.encoderCalls).toHaveLength(0)
+  expect(state.encoderBinaryCalls).toHaveLength(1)
+  expect(state.finishBundleCalls).toHaveLength(0)
+  expect(state.bundleBinaryCalls).toHaveLength(2)
+  const bytes = state.encoderBinaryCalls[0]!
+  expect(bytes instanceof Uint8Array).toBe(true)
+  expect(bytes[0]).toBe(1)
+
+  const r = new BinaryReader(bytes)
+  expect(r.u8()).toBe(1)
+
+  // First render pass: depth-stencil + clear/load/discard color variants.
+  r.expectU8(0x01)
+  expect(r.u8()).toBe(1) // depth-stencil attachment present
+  expect(r.u8()).toBe(3) // color attachment count
+  // Attachment 0: clear/store, resolve target, depthSlice, RGBA clear value (alpha defaulted).
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(colorViewId)
+  expect(r.u32()).toBe(resolveViewId)
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(1)
+  expect(r.u8()).toBe(0) // loadOp clear
+  expect(r.u8()).toBe(0) // storeOp store
+  expect([
+    r.f64(),
+    r.f64(),
+    r.f64(),
+    r.f64(),
+  ]).toEqual([0.25, 0.5, 0.75, 1])
+  // Attachment 1: load/discard without resolve, depthSlice or clear value bytes.
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(colorViewId)
+  expect(r.u32()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(1) // loadOp load
+  expect(r.u8()).toBe(1) // storeOp discard
+  // Attachment 2: null.
+  expect(r.u8()).toBe(0)
+  // Depth-stencil: view, flags (clear/store/readOnly + stencil clear/discard), clear values.
+  expect(r.u32()).toBe(depthViewId)
+  expect(r.u8()).toBe(0xB5)
+  expect(r.u8()).toBe(0x01)
+  expect(r.f32()).toBe(0.75)
+  expect(r.u32()).toBe(3)
+  r.expectU8(0x10)
+  expect(r.u32()).toBe(renderPipelineId)
+  r.expectU8(0x11)
+  expect(r.u32()).toBe(0)
+  expect(r.u32()).toBe(renderBindGroupId)
+  expect(r.u16()).toBe(2)
+  expect([
+    r.u32(),
+    r.u32(),
+  ]).toEqual([16, 32])
+  r.expectU8(0x11)
+  expect(r.u32()).toBe(1)
+  expect(r.u32()).toBe(renderBindGroupId)
+  expect(r.u16()).toBe(1)
+  expect(r.u32()).toBe(8)
+  r.expectU8(0x11)
+  expect(r.u32()).toBe(2)
+  expect(r.u32()).toBe(renderBindGroupId)
+  expect(r.u16()).toBe(1)
+  expect(r.u32()).toBe(4)
+  r.expectU8(0x11)
+  expect(r.u32()).toBe(3)
+  expect(r.u32()).toBe(renderBindGroupId)
+  expect(r.u16()).toBe(0)
+  r.expectU8(0x12)
+  expect(r.u32()).toBe(0)
+  expect(r.u32()).toBe(vertexBufferId)
+  expect(r.f64()).toBe(8)
+  expect(r.u8()).toBe(1)
+  expect(r.f64()).toBe(64)
+  r.expectU8(0x12)
+  expect(r.u32()).toBe(1)
+  expect(r.u32()).toBe(vertexBufferId)
+  expect(r.f64()).toBe(0)
+  expect(r.u8()).toBe(0)
+  r.expectU8(0x13)
+  expect(r.u32()).toBe(indexBufferId)
+  expect(r.u8()).toBe(0) // uint16
+  expect(r.f64()).toBe(4)
+  expect(r.u8()).toBe(1)
+  expect(r.f64()).toBe(12)
+  r.expectU8(0x13)
+  expect(r.u32()).toBe(indexBufferId)
+  expect(r.u8()).toBe(1) // uint32
+  expect(r.f64()).toBe(8)
+  expect(r.u8()).toBe(0)
+  r.expectU8(0x18)
+  expect([
+    r.f32(),
+    r.f32(),
+    r.f32(),
+    r.f32(),
+    r.f32(),
+    r.f32(),
+  ]).toEqual([1.5, 2.5, 640, 480, 0, 1])
+  r.expectU8(0x19)
+  expect([
+    r.u32(),
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]).toEqual([4, 5, 100, 200])
+  r.expectU8(0x1B)
+  expect(r.u32()).toBe(7)
+  r.expectU8(0x1A)
+  expect([
+    r.f64(),
+    r.f64(),
+    r.f64(),
+    r.f64(),
+  ]).toEqual([0.5, 0.25, 0.125, 1])
+  r.expectU8(0x1A)
+  expect([
+    r.f64(),
+    r.f64(),
+    r.f64(),
+    r.f64(),
+  ]).toEqual([0.1, 0.2, 0.3, 0.4])
+  r.expectU8(0x14)
+  expect([
+    r.u32(),
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]).toEqual([3, 2, 1, 4])
+  r.expectU8(0x15)
+  expect([
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]).toEqual([6, 2, 1])
+  expect(r.i32()).toBe(-3)
+  expect(r.u32()).toBe(4)
+  r.expectU8(0x16)
+  expect(r.u32()).toBe(indirectBufferId)
+  expect(r.f64()).toBe(16)
+  r.expectU8(0x17)
+  expect(r.u32()).toBe(indirectBufferId)
+  expect(r.f64()).toBe(32)
+  r.expectU8(0x1C)
+  expect(r.u32()).toBe(2)
+  expect([
+    r.u32(),
+    r.u32(),
+  ]).toEqual([bundle1Id, bundle2Id])
+  r.expectU8(0xFF)
+
+  // Second render pass: default clear value (zeros), depth load/discard, stencil load/store, stencilReadOnly.
+  r.expectU8(0x01)
+  expect(r.u8()).toBe(1)
+  expect(r.u8()).toBe(1)
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(colorViewId)
+  expect(r.u32()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect([
+    r.f64(),
+    r.f64(),
+    r.f64(),
+    r.f64(),
+  ]).toEqual([0, 0, 0, 0])
+  expect(r.u32()).toBe(depthViewId)
+  expect(r.u8()).toBe(0xEF)
+  expect(r.u8()).toBe(0x02)
+  r.expectU8(0xFF)
+
+  // Compute pass.
+  r.expectU8(0x02)
+  r.expectU8(0x20)
+  expect(r.u32()).toBe(computePipelineId)
+  r.expectU8(0x21)
+  expect(r.u32()).toBe(0)
+  expect(r.u32()).toBe(computeBindGroupId)
+  expect(r.u16()).toBe(2)
+  expect([
+    r.u32(),
+    r.u32(),
+  ]).toEqual([4, 8])
+  r.expectU8(0x21)
+  expect(r.u32()).toBe(1)
+  expect(r.u32()).toBe(computeBindGroupId)
+  expect(r.u16()).toBe(0)
+  r.expectU8(0x22)
+  expect([
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]).toEqual([4, 2, 1])
+  r.expectU8(0x22)
+  expect([
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]).toEqual([2, 3, 5])
+  r.expectU8(0x23)
+  expect(r.u32()).toBe(indirectBufferId)
+  expect(r.f64()).toBe(8)
+  r.expectU8(0xFF)
+
+  // Copy ops.
+  r.expectU8(0x03)
+  expect(r.u32()).toBe(vertexBufferId)
+  expect(r.f64()).toBe(16)
+  expect(r.u32()).toBe(indexBufferId)
+  expect(r.f64()).toBe(32)
+  expect(r.f64()).toBe(64)
+
+  r.expectU8(0x04)
+  expect(r.u32()).toBe(vertexBufferId)
+  expect(r.f64()).toBe(12)
+  expect(r.optionalU32()).toBe(256)
+  expect(r.optionalU32()).toBe(2)
+  expect(readCopyTexture(r)).toEqual({
+    texture: destinationTextureId,
+    mipLevel: 1,
+    origin: [1, 2, 3],
+    aspect: 0,
+  })
+  expect(readExtent(r)).toEqual([16, 8, 2])
+
+  r.expectU8(0x05)
+  expect(readCopyTexture(r)).toEqual({
+    texture: sourceTextureId,
+    mipLevel: 2,
+    origin: [4, 5, 0],
+    aspect: 2,
+  })
+  expect(readCopyBuffer(r)).toEqual({
+    buffer: indexBufferId,
+    offset: 64,
+    bytesPerRow: 128,
+    rowsPerImage: 4,
+  })
+  expect(readExtent(r)).toEqual([8, 4, 1])
+
+  r.expectU8(0x06)
+  expect(readCopyTexture(r)).toEqual({
+    texture: sourceTextureId,
+    mipLevel: 0,
+    origin: [1, 2, 3],
+    aspect: 1,
+  })
+  expect(readCopyTexture(r)).toEqual({
+    texture: destinationTextureId,
+    mipLevel: 3,
+    origin: [4, 5, 6],
+    aspect: 0,
+  })
+  expect(readExtent(r)).toEqual([16, 1, 1])
+  expect(r.done).toBe(true)
+})
+
+test('binary path detects surface render pass views and surface copy destinations for presentation', () => {
+  const { device, state, backendState } = setupBinary()
+  const canvas = { width: 64, height: 64 } as HTMLCanvasElement
+  const context = device.canvasContext(canvas)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+  const buffer = device.createBuffer({ size: 64 * 64 * 4, usage: GPUBufferUsage.COPY_SRC })
+  const texture = device.createTexture({
+    size: { width: 64, height: 64 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  })
+
+  // A render pass into a surface view presents without scanning legacy JSON ops.
+  state.acquired = {
+    textureId: 300,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const view = context.getCurrentTexture().createView()
+  const viewId = state.textureViewCreates[0]!.id
+  const encoder1 = device.createCommandEncoder()
+  const pass = encoder1.beginRenderPass({
+    colorAttachments: [
+      { view, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  pass.end()
+  const frame1 = encoder1.finish()
+  device.queue.submit([frame1])
+  expect(state.encoderCalls).toHaveLength(0)
+  expect(state.encoderBinaryCalls).toHaveLength(1)
+  expect(state.submits[0]).toEqual({
+    ids: [state.commandBufferIds[0]!],
+    presentAfter: true,
+  })
+  expect(state.destroyedTextureViews).toEqual([viewId])
+  expect(backendState.presentCalls).toHaveLength(0)
+
+  // copyBufferToTexture into the acquired surface texture presents.
+  state.acquired = {
+    textureId: 301,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const surface2 = context.getCurrentTexture()
+  const encoder2 = device.createCommandEncoder()
+  encoder2.copyBufferToTexture(
+    { buffer, bytesPerRow: 256, rowsPerImage: 64 },
+    { texture: surface2 },
+    { width: 64, height: 64 },
+  )
+  const frame2 = encoder2.finish()
+  device.queue.submit([frame2])
+  expect(state.submits[1]).toEqual({
+    ids: [state.commandBufferIds[1]!],
+    presentAfter: true,
+  })
+
+  // copyTextureToTexture into the acquired surface texture presents.
+  state.acquired = {
+    textureId: 302,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const surface3 = context.getCurrentTexture()
+  const encoder3 = device.createCommandEncoder()
+  encoder3.copyTextureToTexture(
+    { texture },
+    { texture: surface3 },
+    { width: 64, height: 64 },
+  )
+  const frame3 = encoder3.finish()
+  device.queue.submit([frame3])
+  expect(state.submits[2]).toEqual({
+    ids: [state.commandBufferIds[2]!],
+    presentAfter: true,
+  })
+
+  // A copy into an ordinary texture does not present even with an acquired surface.
+  state.acquired = {
+    textureId: 303,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  context.getCurrentTexture()
+  const encoder4 = device.createCommandEncoder()
+  encoder4.copyTextureToTexture({ texture }, { texture }, { width: 4, height: 4 })
+  const frame4 = encoder4.finish()
+  device.queue.submit([frame4])
+  expect(state.submits[3]).toEqual({
+    ids: [state.commandBufferIds[3]!],
+    presentAfter: false,
+  })
+
+  expect(state.encoderBinaryCalls).toHaveLength(4)
+  expect(state.encoderCalls).toHaveLength(0)
+  expect(backendState.presentCalls).toHaveLength(0)
+})
+
+test('binary render bundle encoder ships descriptor JSON plus versioned pass stream', () => {
+  const { device, state } = setupBinary()
+  const layout = device.createBindGroupLayout({ entries: [] })
+  const bindGroup = device.createBindGroup({ layout, entries: [] })
+  const bindGroupId = state.bindGroupDescs[0]!.id
+  const shader = device.createShaderModule({ code: '' })
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader },
+  })
+  const pipelineId = state.renderPipelineDescs[0]!.id
+
+  const encoder = device.createRenderBundleEncoder({
+    label: 'scene bundle',
+    colorFormats: ['bgra8unorm', null],
+    depthStencilFormat: 'depth24plus-stencil8',
+    sampleCount: 4,
+    depthReadOnly: true,
+    stencilReadOnly: true,
+  })
+  encoder.setPipeline(pipeline)
+  encoder.setBindGroup(0, bindGroup, [16])
+  encoder.draw(6, 2, 3, 4)
+  const bundle = encoder.finish({ label: 'bundle label' })
+  expect(bundle.label).toBe('bundle label')
+  expect(state.finishBundleCalls).toHaveLength(0)
+  expect(state.bundleBinaryCalls).toHaveLength(1)
+  const call = state.bundleBinaryCalls[0]!
+  const expectedDescriptor = {
+    label: 'scene bundle',
+    colorFormats: ['bgra8unorm', null],
+    depthStencilFormat: 'depth24plus-stencil8',
+    sampleCount: 4,
+    depthReadOnly: true,
+    stencilReadOnly: true,
+  }
+  expect(call.descriptor).toEqual(expectedDescriptor)
+  expect(call.descJson).toBe(JSON.stringify(expectedDescriptor))
+  expect(call.bytes instanceof Uint8Array).toBe(true)
+  const r = new BinaryReader(call.bytes)
+  expect(r.u8()).toBe(1)
+  r.expectU8(0x10)
+  expect(r.u32()).toBe(pipelineId)
+  r.expectU8(0x11)
+  expect(r.u32()).toBe(0)
+  expect(r.u32()).toBe(bindGroupId)
+  expect(r.u16()).toBe(1)
+  expect(r.u32()).toBe(16)
+  r.expectU8(0x14)
+  expect([
+    r.u32(),
+    r.u32(),
+    r.u32(),
+    r.u32(),
+  ]).toEqual([6, 2, 3, 4])
+  r.expectU8(0xFF)
+  expect(r.done).toBe(true)
+})
+
+test('BinaryCommandWriter grows beyond 4096 bytes preserving little-endian data and resets to the version byte', () => {
+  const writer = new BinaryCommandWriter()
+  expect(writer.size).toBe(1)
+  expect([
+    ...writer.bytes(),
+  ]).toEqual([1])
+  writer.u32(0x1122_3344)
+  for (let i = 0; i < 1100; i++)
+    writer.u32(0xA000_0000 + i)
+  expect(writer.size).toBe(1 + 4 + 1100 * 4)
+  expect(writer.size > 4096).toBe(true)
+  const bytes = writer.bytes()
+  expect(bytes.length).toBe(writer.size)
+  expect([
+    ...bytes.subarray(0, 5),
+  ]).toEqual([1, 0x44, 0x33, 0x22, 0x11])
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  expect(view.getUint32(5, true)).toBe(0xA000_0000)
+  expect(view.getUint32(5 + 1099 * 4, true)).toBe(0xA000_0000 + 1099)
+  expect(view.getUint32(5 + 1099 * 4, false)).not.toBe(0xA000_0000 + 1099)
+  writer.reset()
+  expect(writer.size).toBe(1)
+  expect([
+    ...writer.bytes(),
+  ]).toEqual([1])
+  writer.u16(0xBEEF).u8(0x7F)
+  expect(writer.size).toBe(4)
+  expect([
+    ...writer.bytes(),
+  ]).toEqual([1, 0xEF, 0xBE, 0x7F])
+})
+
+test('binary encoder sends streams larger than 4096 bytes after writer growth', () => {
+  const { device, state } = setupBinary()
+  const texture = device.createTexture({
+    size: { width: 16, height: 16 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const view = texture.createView()
+  const viewId = state.textureViewCreates[0]!.id
+  const encoder = device.createCommandEncoder()
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [
+      { view, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  for (let i = 0; i < 400; i++)
+    pass.draw(i + 1, 2, 3, 4)
+  pass.end()
+  encoder.finish()
+  expect(state.encoderBinaryCalls).toHaveLength(1)
+  const bytes = state.encoderBinaryCalls[0]!
+  expect(bytes.length > 4096).toBe(true)
+  const r = new BinaryReader(bytes)
+  expect(r.u8()).toBe(1)
+  r.expectU8(0x01)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(1)
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(viewId)
+  expect(r.u32()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect([
+    r.f64(),
+    r.f64(),
+    r.f64(),
+    r.f64(),
+  ]).toEqual([0, 0, 0, 0])
+  for (let i = 0; i < 400; i++) {
+    r.expectU8(0x14)
+    expect([
+      r.u32(),
+      r.u32(),
+      r.u32(),
+      r.u32(),
+    ]).toEqual([i + 1, 2, 3, 4])
+  }
+  r.expectU8(0xFF)
+  expect(r.done).toBe(true)
+})
+
+test('command encoders reuse the device writer pool and return writers on resize skips', () => {
+  const { device, state } = setupBinary()
+  const seeded = device.acquireCommandWriter()
+  device.releaseCommandWriter(seeded)
+
+  const encoder1 = device.createCommandEncoder()
+  const pass1 = encoder1.beginRenderPass({ colorAttachments: [] })
+  pass1.end()
+  encoder1.finish()
+  const reused1 = device.acquireCommandWriter()
+  expect(reused1).toBe(seeded)
+  expect(reused1.size).toBe(1)
+  device.releaseCommandWriter(reused1)
+
+  const encoder2 = device.createCommandEncoder()
+  encoder2.finish()
+  const reused2 = device.acquireCommandWriter()
+  expect(reused2).toBe(seeded)
+  device.releaseCommandWriter(reused2)
+
+  const canvas = { width: 64, height: 64 } as HTMLCanvasElement
+  const context = device.canvasContext(canvas)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+  state.acquired = {
+    textureId: 200,
+    width: 80,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const view = context.getCurrentTexture().createView()
+  const binaryCallsBeforeSkip = state.encoderBinaryCalls.length
+  const skippedEncoder = device.createCommandEncoder()
+  const pass2 = skippedEncoder.beginRenderPass({
+    colorAttachments: [
+      { view, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  pass2.end()
+  const skipped = skippedEncoder.finish() as unknown as { id: number, skippedOnResize: boolean }
+  expect(skipped.id).toBe(0)
+  expect(skipped.skippedOnResize).toBe(true)
+  expect(state.encoderBinaryCalls.length).toBe(binaryCallsBeforeSkip)
+  const reusedAfterSkip = device.acquireCommandWriter()
+  expect(reusedAfterSkip).toBe(seeded)
+  expect(reusedAfterSkip.size).toBe(1)
+  device.releaseCommandWriter(reusedAfterSkip)
+
+  device.takeSurfaceSizeMismatch()
+  canvas.width = 80
+  canvas.height = 64
+  const retryView = context.getCurrentTexture().createView()
+  const retryEncoder = device.createCommandEncoder()
+  const retryPass = retryEncoder.beginRenderPass({
+    colorAttachments: [
+      { view: retryView, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  retryPass.end()
+  retryEncoder.finish()
+  expect(state.encoderBinaryCalls.length).toBe(binaryCallsBeforeSkip + 1)
+  const reusedAfterRetry = device.acquireCommandWriter()
+  expect(reusedAfterRetry).toBe(seeded)
+  device.releaseCommandWriter(reusedAfterRetry)
+})
+
+test('binary path skips surface-touching frame on resize mismatch, then encodes after retry at new size', () => {
+  const { device, state, backendState } = setupBinary()
+  const canvas = { width: 64, height: 64 } as HTMLCanvasElement
+  const context = device.canvasContext(canvas)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+
+  state.acquired = {
+    textureId: 200,
+    width: 80,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const view = context.getCurrentTexture().createView()
+
+  const uploadEncoder = device.createCommandEncoder()
+  const upload = uploadEncoder.finish()
+  expect(state.encoderBinaryCalls).toHaveLength(1)
+
+  const frameEncoder = device.createCommandEncoder()
+  const pass = frameEncoder.beginRenderPass({
+    colorAttachments: [
+      { view, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  pass.end()
+  const frame = frameEncoder.finish() as unknown as { id: number, skippedOnResize: boolean }
+  expect(frame.id).toBe(0)
+  expect(frame.skippedOnResize).toBe(true)
+  expect(state.encoderBinaryCalls).toHaveLength(1)
+  expect(state.commandBufferIds).toHaveLength(1)
+
+  device.queue.submit([upload, frame as unknown as GPUCommandBuffer])
+  expect(state.submits).toEqual([
+    {
+      ids: [state.commandBufferIds[0]!],
+      presentAfter: false,
+    },
+  ])
+  expect(backendState.presentCalls).toHaveLength(0)
+  const viewId = state.textureViewCreates[0]!.id
+  expect(device.takeSurfaceSizeMismatch()).toBe(true)
+  expect(device.takeSurfaceSizeMismatch()).toBe(false)
+  expect(state.destroyedTextureViews).toEqual([viewId])
+
+  canvas.width = 80
+  canvas.height = 64
+  const retryView = context.getCurrentTexture().createView()
+  const retryViewId = state.textureViewCreates[1]!.id
+  const retryEncoder = device.createCommandEncoder()
+  const retryPass = retryEncoder.beginRenderPass({
+    colorAttachments: [
+      { view: retryView, loadOp: 'clear', storeOp: 'store' },
+    ],
+  })
+  retryPass.end()
+  const retryFrame = retryEncoder.finish()
+  expect(state.encoderBinaryCalls).toHaveLength(2)
+  expect(state.commandBufferIds).toHaveLength(2)
+  expect(state.encoderCalls).toHaveLength(0)
+
+  device.queue.submit([retryFrame])
+  expect(state.submits).toEqual([
+    {
+      ids: [state.commandBufferIds[0]!],
+      presentAfter: false,
+    },
+    {
+      ids: [state.commandBufferIds[1]!],
+      presentAfter: true,
+    },
+  ])
+  expect(backendState.presentCalls).toHaveLength(0)
+  expect(state.destroyedTextureViews).toEqual([viewId, retryViewId])
+  expect(device.takeSurfaceSizeMismatch()).toBe(false)
+})
+
+test('binary copy ops encode optional layout fields, offsets, origins and normalized extents', () => {
+  const { device, state } = setupBinary()
+  const buffer = device.createBuffer({
+    size: 1024,
+    usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+  })
+  const bufferId = state.bufferCreates[0]!.id
+  const textureA = device.createTexture({
+    size: { width: 16, height: 16 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  })
+  const textureB = device.createTexture({
+    size: { width: 16, height: 16 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
+  })
+  const [textureAId, textureBId] = state.textureDescs.map(entry => entry.id) as [number, number]
+
+  const encoder = device.createCommandEncoder()
+  encoder.copyBufferToTexture(
+    {
+      buffer,
+      offset: 12,
+      bytesPerRow: 0,
+      rowsPerImage: 0,
+    },
+    {
+      texture: textureA,
+      mipLevel: 2,
+      origin: [1, 2, 3],
+      aspect: 'stencil-only',
+    },
+    { width: 4, height: 3 },
+  )
+  encoder.copyBufferToTexture(
+    {
+      buffer,
+      offset: 0,
+      bytesPerRow: null,
+      rowsPerImage: null,
+    } as unknown as GPUImageCopyBuffer,
+    {
+      texture: textureA,
+      origin: { x: 5 },
+      aspect: 'depth-only',
+    },
+    8 as unknown as GPUExtent3D,
+  )
+  encoder.copyTextureToBuffer(
+    {
+      texture: textureB,
+      mipLevel: 1,
+      origin: { x: 2, y: 3, z: 4 },
+    },
+    {
+      buffer,
+      offset: 64,
+      bytesPerRow: 256,
+      rowsPerImage: undefined,
+    },
+    { width: 16, height: 8, depthOrArrayLayers: 2 },
+  )
+  encoder.copyTextureToTexture(
+    {
+      texture: textureA,
+      origin: [0, 1],
+      aspect: 'all',
+    },
+    {
+      texture: textureB,
+      mipLevel: 4,
+      origin: { y: 7 },
+    },
+    [4, 4],
+  )
+  encoder.copyBufferToBuffer(buffer, 4, buffer, 128, 256)
+  encoder.finish()
+  expect(state.encoderBinaryCalls).toHaveLength(1)
+  expect(state.encoderCalls).toHaveLength(0)
+
+  const r = new BinaryReader(state.encoderBinaryCalls[0]!)
+  expect(r.u8()).toBe(1)
+
+  r.expectU8(0x04)
+  expect(r.u32()).toBe(bufferId)
+  expect(r.f64()).toBe(12)
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(0)
+  expect(r.u8()).toBe(1)
+  expect(r.u32()).toBe(0)
+  expect(readCopyTexture(r)).toEqual({
+    texture: textureAId,
+    mipLevel: 2,
+    origin: [1, 2, 3],
+    aspect: 1,
+  })
+  expect(readExtent(r)).toEqual([4, 3, 1])
+
+  r.expectU8(0x04)
+  expect(r.u32()).toBe(bufferId)
+  expect(r.f64()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(r.u8()).toBe(0)
+  expect(readCopyTexture(r)).toEqual({
+    texture: textureAId,
+    mipLevel: 0,
+    origin: [5, 0, 0],
+    aspect: 2,
+  })
+  expect(readExtent(r)).toEqual([8, 1, 1])
+
+  r.expectU8(0x05)
+  expect(readCopyTexture(r)).toEqual({
+    texture: textureBId,
+    mipLevel: 1,
+    origin: [2, 3, 4],
+    aspect: 0,
+  })
+  expect(readCopyBuffer(r)).toEqual({
+    buffer: bufferId,
+    offset: 64,
+    bytesPerRow: 256,
+    rowsPerImage: null,
+  })
+  expect(readExtent(r)).toEqual([16, 8, 2])
+
+  r.expectU8(0x06)
+  expect(readCopyTexture(r)).toEqual({
+    texture: textureAId,
+    mipLevel: 0,
+    origin: [0, 1, 0],
+    aspect: 0,
+  })
+  expect(readCopyTexture(r)).toEqual({
+    texture: textureBId,
+    mipLevel: 4,
+    origin: [0, 7, 0],
+    aspect: 0,
+  })
+  expect(readExtent(r)).toEqual([4, 4, 1])
+
+  r.expectU8(0x03)
+  expect(r.u32()).toBe(bufferId)
+  expect(r.f64()).toBe(4)
+  expect(r.u32()).toBe(bufferId)
+  expect(r.f64()).toBe(128)
+  expect(r.f64()).toBe(256)
+  expect(r.done).toBe(true)
+})
+
+test('host without binary finish methods keeps the legacy JSON command path', () => {
+  const { device, host, state } = setup()
+  expect(typeof host.finishCommandEncoderBinary).toBe('undefined')
+  expect(typeof host.finishRenderBundleBinary).toBe('undefined')
+  const texture = device.createTexture({
+    size: { width: 4, height: 4 },
+    format: 'rgba8unorm',
+    usage: GPUTextureUsage.RENDER_ATTACHMENT,
+  })
+  const view = texture.createView()
+  const encoder = device.createCommandEncoder()
+  const pass = encoder.beginRenderPass({
+    colorAttachments: [
+      {
+        view,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: [1, 0, 0, 1],
+      },
+    ],
+  })
+  pass.draw(3)
+  pass.end()
+  encoder.finish()
+  const bundleEncoder = device.createRenderBundleEncoder({
+    colorFormats: ['rgba8unorm'],
+  })
+  bundleEncoder.draw(3)
+  bundleEncoder.finish()
+
+  expect(state.encoderCalls).toHaveLength(1)
+  const ops = state.encoderCalls[0] as { op: string, ops: { op: string }[] }[]
+  expect(ops[0]!.op).toBe('beginRenderPass')
+  expect(ops[0]!.ops.map(op => op.op)).toEqual(['draw'])
+  expect(state.finishBundleCalls).toHaveLength(1)
+  expect(state.finishBundleCalls[0]!.ops).toEqual([
+    {
+      op: 'draw',
+      vertexCount: 3,
+      instanceCount: 1,
+      firstVertex: 0,
+      firstInstance: 0,
+    },
+  ])
+  expect(state.encoderBinaryCalls).toHaveLength(0)
+  expect(state.bundleBinaryCalls).toHaveLength(0)
 })
