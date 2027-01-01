@@ -357,7 +357,7 @@ export class Image extends ImageBitmap {
       const response = await fetch(url)
       if (!response.ok)
         throw new Error(`Image: fetching ${JSON.stringify(url)} answered ${response.status} ${response.statusText}`)
-      const bitmap = nshGpuBackend.decodeImage(new Uint8Array(await response.arrayBuffer()))
+      const bitmap = await decodeImageAsync(new Uint8Array(await response.arrayBuffer()))
       if (sequence !== this.loadSequence) {
         bitmap.close()
         return
@@ -394,6 +394,14 @@ function bytesOf(view: ArrayBufferView): Uint8Array {
     : bytes.slice()
 }
 
+/** The decoded image of `bytes`, off JS's thread when the backend supports it. */
+function decodeImageAsync(bytes: Uint8Array): Promise<NativeImageBitmap> {
+  const backend = nshGpuBackend
+  return backend.decodeImageAsync !== undefined
+    ? backend.decodeImageAsync(bytes)
+    : Promise.resolve(backend.decodeImage(bytes))
+}
+
 /**
  * `createImageBitmap` over the Rust decoder: a `Blob` (fetched, or an
  * asset's), encoded bytes (PNG, JPEG or WebP) as an `ArrayBuffer` or a view,
@@ -408,13 +416,13 @@ export async function createImageBitmap(source: ImageBitmapSource, options?: Ima
   if (source instanceof ImageBitmap)
     return source
   if (source instanceof Blob)
-    return new ImageBitmap(nshGpuBackend.decodeImage(await source.bytes()))
+    return new ImageBitmap(await decodeImageAsync(await source.bytes()))
   if (source instanceof ImageData)
     return new ImageBitmap(nativeImageOf(source)!)
   if (source instanceof ArrayBuffer)
-    return new ImageBitmap(nshGpuBackend.decodeImage(new Uint8Array(source)))
+    return new ImageBitmap(await decodeImageAsync(new Uint8Array(source)))
   if (ArrayBuffer.isView(source))
-    return new ImageBitmap(nshGpuBackend.decodeImage(bytesOf(source)))
+    return new ImageBitmap(await decodeImageAsync(bytesOf(source)))
   throw new TypeError(`createImageBitmap: a Blob, an ArrayBuffer or a view of one, an ImageData or an ImageBitmap, not ${typeof source}`)
 }
 

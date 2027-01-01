@@ -86,6 +86,8 @@ export interface HostGpuBackend<Image = NativeImageBitmap> {
   createDevice: (surface: PixiSurface) => HostGpuDevice<Image>
   /** The image of encoded `bytes` (PNG, JPEG or WebP), decoded. */
   decodeImage: (bytes: Uint8Array) => Image
+  /** The image of encoded `bytes`, decoded off JS's thread when the host can; falls back to `decodeImage`. */
+  decodeImageAsync?: (bytes: Uint8Array) => Promise<Image>
   /** An image of raw RGBA `data`, `width` × `height`. */
   createImage: (width: number, height: number, data: Uint8Array) => Image
   /** Makes the back buffer the device last acquired the frame the view shows next. */
@@ -96,6 +98,7 @@ export interface HostGpuBackend<Image = NativeImageBitmap> {
 export const nshGpuBackend: HostGpuBackend = {
   createDevice: surface => new WgpuDevice(surface),
   decodeImage: bytes => new NativeImageBitmap(bytes),
+  decodeImageAsync: bytes => NativeImageBitmap.decodeAsync(bytes),
   createImage: (width, height, data) => NativeImageBitmap.fromRgba(width, height, data),
   present: device => device.present(),
 }
