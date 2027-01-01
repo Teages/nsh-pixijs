@@ -22,6 +22,7 @@ nsh-pixijs/native.d.ts: NativeCanvas2D.get textBaseline 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.get width 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.lineTo 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.measureText 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.measureTextValues 0.2.1
 nsh-pixijs/native.d.ts: NativeCanvas2D.moveTo 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.putImageData 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.rect 0.1.0
@@ -29,6 +30,7 @@ nsh-pixijs/native.d.ts: NativeCanvas2D.resetTransform 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.resize 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.restore 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.rgba 0.1.0
+nsh-pixijs/native.d.ts: NativeCanvas2D.rgbaRect 0.2.1
 nsh-pixijs/native.d.ts: NativeCanvas2D.rotate 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.save 0.1.0
 nsh-pixijs/native.d.ts: NativeCanvas2D.scale 0.1.0
@@ -72,6 +74,7 @@ nsh-pixijs/native.d.ts: NativeImageBitmap.constructor 0.1.0
 nsh-pixijs/native.d.ts: NativeImageBitmap.dispose 0.1.0
 nsh-pixijs/native.d.ts: NativeImageBitmap.get height 0.1.0
 nsh-pixijs/native.d.ts: NativeImageBitmap.get width 0.1.0
+nsh-pixijs/native.d.ts: NativeImageBitmap.static decodeAsync 0.2.1
 nsh-pixijs/native.d.ts: NativeImageBitmap.static fromRgba 0.1.0
 nsh-pixijs/native.d.ts: NativeImageBitmap.toPng 0.1.0
 nsh-pixijs/native.d.ts: PixiSurface 0.1.0
@@ -123,7 +126,9 @@ nsh-pixijs/native.d.ts: WgpuDevice.destroyTextureView 0.1.0
 nsh-pixijs/native.d.ts: WgpuDevice.dispose 0.1.0
 nsh-pixijs/native.d.ts: WgpuDevice.featuresJson 0.1.0
 nsh-pixijs/native.d.ts: WgpuDevice.finishCommandEncoder 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.finishCommandEncoderBinary 0.2.1
 nsh-pixijs/native.d.ts: WgpuDevice.finishRenderBundle 0.1.0
+nsh-pixijs/native.d.ts: WgpuDevice.finishRenderBundleBinary 0.2.1
 nsh-pixijs/native.d.ts: WgpuDevice.get deviceGeneration 0.1.0
 nsh-pixijs/native.d.ts: WgpuDevice.get isCurrent 0.1.0
 nsh-pixijs/native.d.ts: WgpuDevice.get presentedHeight 0.1.0
