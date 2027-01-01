@@ -878,6 +878,73 @@ test('Image dispatches load and error events to onload/onerror and addEventListe
   expect(errorListenerEvent?.type).toBe('error')
 })
 
+test('createImageBitmap and Image decode encoded bytes asynchronously', async () => {
+  if (!native)
+    return
+  const png = Uint8Array.from(atob(QUAD_PNG), char => char.charCodeAt(0))
+
+  // Encoded bytes as an ArrayBuffer, a view and a Blob all decode off-thread.
+  const fromBuffer = await createImageBitmap(png.buffer)
+  expect(fromBuffer.width).toBe(2)
+  expect(fromBuffer.height).toBe(2)
+  const fromView = await createImageBitmap(png)
+  expect(fromView.width).toBe(2)
+  expect(fromView.height).toBe(2)
+  const fromBlob = await createImageBitmap(new Blob([png]))
+  expect(fromBlob.width).toBe(2)
+  expect(fromBlob.height).toBe(2)
+  const invalidBytes = new Uint8Array([1, 2, 3])
+  await expect(createImageBitmap(new Blob([invalidBytes]))).rejects.toThrow(/PNG/)
+
+  // The network fetch path of `Image` awaits the async decoder too.
+  const originalFetch = globalThis.fetch
+  let fetched = false
+  globalThis.fetch = (async () => {
+    fetched = true
+    return {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      arrayBuffer: async () => png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength),
+    } as unknown as Response
+  }) as typeof fetch
+  try {
+    const loaded = new Image()
+    let loadedEvent: Event | undefined
+    loaded.onload = (event) => {
+      loadedEvent = event
+    }
+    loaded.src = 'https://example.test/quad.png'
+    await loaded.decode()
+    await Promise.resolve()
+    expect(fetched).toBe(true)
+    expect(loaded.complete).toBe(true)
+    expect(loaded.width).toBe(2)
+    expect(loaded.height).toBe(2)
+    expect(loadedEvent?.type).toBe('load')
+
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer,
+    }) as unknown as Response) as typeof fetch
+    const failed = new Image()
+    let errorEvent: Event | undefined
+    failed.onerror = (event) => {
+      errorEvent = event
+    }
+    failed.src = 'https://example.test/broken.png'
+    await expect(failed.decode()).rejects.toThrow(/PNG/)
+    await Promise.resolve()
+    expect(failed.complete).toBe(true)
+    expect(errorEvent?.type).toBe('error')
+  }
+  finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('pixi.js Text with style.trim finds its ink through drawImage and strokeRect', () => {
   if (!native)
     return

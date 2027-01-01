@@ -9,6 +9,7 @@
 //! `rgba8unorm` or `bgra8unorm` destination.
 
 use std::{
+    borrow::Cow,
     io::Cursor,
     sync::{
         Arc,
@@ -53,6 +54,22 @@ impl NativeImageBitmap {
             id,
             image: Some(Arc::new(image)),
         })
+    }
+
+    /// The image of encoded `bytes` (PNG, JPEG, WebP or SVG), decoded off
+    /// the JS thread on native; resolves to the image `new` builds.
+    pub async fn decode_async(bytes: Vec<u8>) -> Result<Self, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match decode_pool::spawn(move || NativeImageBitmap::new(bytes)).await {
+                Ok(decoded) => decoded,
+                Err(panic) => Err(panic),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            NativeImageBitmap::new(bytes)
+        }
     }
 
     /// An image of raw RGBA `data`, `width` × `height`.
@@ -174,10 +191,128 @@ impl NativeImageBitmap {
     }
 }
 
+/// Decodes run on a small, lazily started pool of native threads so many
+/// images in flight never block the JS thread or create a thread per image.
+#[cfg(not(target_arch = "wasm32"))]
+mod decode_pool {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{
+            Arc, Mutex, OnceLock,
+            mpsc::{self, Sender},
+        },
+        task::{Context, Poll, Waker},
+        thread,
+    };
+
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+
+    /// Sends work to the pool; started once, when the first image decodes
+    /// off-thread.
+    static POOL: OnceLock<Sender<Job>> = OnceLock::new();
+
+    fn pool() -> &'static Sender<Job> {
+        POOL.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<Job>();
+            let receiver = Arc::new(Mutex::new(receiver));
+            let workers =
+                thread::available_parallelism().map_or(2, |count| count.get().clamp(2, 4));
+            for index in 0..workers {
+                let receiver = Arc::clone(&receiver);
+                let _ = thread::Builder::new()
+                    .name(format!("nsh-pixijs-decode-{index}"))
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let receiver = receiver
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                receiver.recv()
+                            };
+                            match job {
+                                Ok(job) => job(),
+                                Err(_) => break,
+                            }
+                        }
+                    });
+            }
+            sender
+        })
+    }
+
+    /// The message of a panic caught in a pool job, as an error JS rejects with.
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        format!("the image decoder panicked: {message}")
+    }
+
+    /// `work`'s result, once a pool thread finishes it; a panic becomes `Err`.
+    pub(super) fn spawn<T>(work: impl FnOnce() -> T + Send + 'static) -> OnPool<Result<T, String>>
+    where
+        T: Send + 'static,
+    {
+        let shared = Arc::new(Mutex::new(State {
+            value: None,
+            waker: None,
+        }));
+        let slot = Arc::clone(&shared);
+        let job: Job = Box::new(move || {
+            let value =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(panic_message);
+            let waker = {
+                let mut state = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.value = Some(value);
+                state.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+        if let Err(mpsc::SendError(job)) = pool().send(job) {
+            // No worker took it (a platform without spare threads): run here.
+            job();
+        }
+        OnPool { shared }
+    }
+
+    struct State<T> {
+        value: Option<T>,
+        waker: Option<Waker>,
+    }
+
+    /// A future for one job on the pool.
+    pub(super) struct OnPool<T> {
+        shared: Arc<Mutex<State<T>>>,
+    }
+
+    impl<T> Future for OnPool<T> {
+        type Output = T;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+            let mut state = self
+                .shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(value) = state.value.take() {
+                Poll::Ready(value)
+            } else {
+                state.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
 /// Rows of an image, copied out for a texture upload.
-pub(crate) struct CopiedRows {
-    /// The rows, top first (or flipped), 4 bytes a pixel, `bytes_per_row` a row.
-    pub data: Vec<u8>,
+pub(crate) struct CopiedRows<'a> {
+    /// The rows, top first (or flipped), 4 bytes a pixel, `bytes_per_row` a row;
+    /// borrowed from the image when no conversion or reordering was needed.
+    pub data: Cow<'a, [u8]>,
     /// A row's bytes.
     pub bytes_per_row: u32,
 }
@@ -203,15 +338,15 @@ pub(crate) fn unpremultiply(channel: u8, alpha: u8) -> u8 {
 
 /// Rows of `data` (straight or premultiplied RGBA8, `size` the image's pixels,
 /// rows from the top) from `src` over `size`, for a texture upload.
-pub(crate) fn copy_rows_from(
-    data: &[u8],
+pub(crate) fn copy_rows_from<'a>(
+    data: &'a [u8],
     size: (u32, u32),
     src: (u32, u32),
     copy: (u32, u32),
     flip_y: bool,
     alpha: Alpha,
     bgra: bool,
-) -> Result<CopiedRows, String> {
+) -> Result<CopiedRows<'a>, String> {
     if copy.0 == 0 || copy.1 == 0 {
         return Err(format!("a copy of {} × {} pixels is empty", copy.0, copy.1));
     }
@@ -223,22 +358,75 @@ pub(crate) fn copy_rows_from(
             copy.0, copy.1, src.0, src.1, size.0, size.1
         ));
     }
+    let image_bytes = u64::from(size.0)
+        .checked_mul(u64::from(size.1))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| {
+            format!(
+                "an image of {} × {} has more bytes of RGBA than fit memory",
+                size.0, size.1
+            )
+        })?;
+    if data.len() < image_bytes {
+        return Err(format!(
+            "the image data has {} bytes of RGBA, not the {image_bytes} its {} × {} pixels need",
+            data.len(),
+            size.0,
+            size.1
+        ));
+    }
     let bytes_per_row = copy.0 * 4;
-    let mut out = Vec::with_capacity(bytes_per_row as usize * copy.1 as usize);
-    for r in 0..copy.1 {
-        let y = if flip_y {
+    let row_bytes = bytes_per_row as usize;
+    let total = row_bytes * copy.1 as usize;
+
+    // The whole image, already in the destination's channel order: borrow it.
+    if alpha == Alpha::Keep
+        && !bgra
+        && !flip_y
+        && src == (0, 0)
+        && copy == size
+        && data.len() >= total
+    {
+        return Ok(CopiedRows {
+            data: Cow::Borrowed(&data[..total]),
+            bytes_per_row,
+        });
+    }
+
+    let image_row_bytes = size.0 as usize * 4;
+    let src_x_bytes = src.0 as usize * 4;
+    let y_of = |r: u32| {
+        if flip_y {
             src.1 + copy.1 - 1 - r
         } else {
             src.1 + r
-        };
-        for x in src.0..src.0 + copy.0 {
-            let offset = ((y * size.0 + x) * 4) as usize;
-            let mut pixel = [
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ];
+        }
+    };
+
+    // Cropping and/or flipping only: each row is one contiguous slice.
+    if alpha == Alpha::Keep && !bgra {
+        let mut out = Vec::with_capacity(total);
+        for r in 0..copy.1 {
+            let start = y_of(r) as usize * image_row_bytes + src_x_bytes;
+            out.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        return Ok(CopiedRows {
+            data: Cow::Owned(out),
+            bytes_per_row,
+        });
+    }
+
+    // Alpha scaling and/or BGRA reordering: write pixels into a pre-sized buffer.
+    let mut out = vec![0u8; total];
+    for r in 0..copy.1 {
+        let start = y_of(r) as usize * image_row_bytes + src_x_bytes;
+        let src_row = &data[start..start + row_bytes];
+        let dst_row = &mut out[r as usize * row_bytes..(r as usize + 1) * row_bytes];
+        let src_pixels = src_row.as_chunks::<4>().0;
+        let dst_pixels = dst_row.as_chunks_mut::<4>().0;
+        for (source, destination) in src_pixels.iter().zip(dst_pixels.iter_mut()) {
+            let mut pixel = *source;
             let a = u32::from(pixel[3]);
             let alpha8 = pixel[3];
             match alpha {
@@ -257,11 +445,11 @@ pub(crate) fn copy_rows_from(
             if bgra {
                 pixel.swap(0, 2);
             }
-            out.extend_from_slice(&pixel);
+            *destination = pixel;
         }
     }
     Ok(CopiedRows {
-        data: out,
+        data: Cow::Owned(out),
         bytes_per_row,
     })
 }
@@ -415,7 +603,14 @@ mod tests {
         });
         let row_0 = [0, 0, 5, 255, 10, 0, 5, 255, 20, 0, 5, 255];
         let row_1 = [0, 10, 5, 155, 10, 10, 5, 155, 20, 10, 5, 155];
-        let copy_rows = |image: &RgbaImage, src, copy, flip_y, alpha, bgra| {
+        fn copy_rows<'a>(
+            image: &'a RgbaImage,
+            src: (u32, u32),
+            copy: (u32, u32),
+            flip_y: bool,
+            alpha: Alpha,
+            bgra: bool,
+        ) -> Result<CopiedRows<'a>, String> {
             copy_rows_from(
                 image.as_raw(),
                 (image.width(), image.height()),
@@ -425,25 +620,25 @@ mod tests {
                 alpha,
                 bgra,
             )
-        };
+        }
 
         let copied = copy_rows(&image, (0, 0), (3, 2), false, Alpha::Keep, false).expect("copied");
         assert_eq!(copied.bytes_per_row, 12);
         let mut expected = Vec::new();
         expected.extend_from_slice(&row_0);
         expected.extend_from_slice(&row_1);
-        assert_eq!(copied.data, expected);
+        assert_eq!(copied.data.as_ref(), expected.as_slice());
 
         let flipped = copy_rows(&image, (0, 0), (3, 2), true, Alpha::Keep, false).expect("flipped");
         let mut expected = Vec::new();
         expected.extend_from_slice(&row_1);
         expected.extend_from_slice(&row_0);
-        assert_eq!(flipped.data, expected);
+        assert_eq!(flipped.data.as_ref(), expected.as_slice());
 
         let one = RgbaImage::from_pixel(1, 1, image::Rgba([200, 100, 50, 128]));
         let premultiplied = copy_rows(&one, (0, 0), (1, 1), false, Alpha::Premultiply, false)
             .expect("premultiplied");
-        assert_eq!(premultiplied.data, vec![100, 50, 25, 128]);
+        assert_eq!(&*premultiplied.data, &[100, 50, 25, 128][..]);
 
         let swapped = copy_rows(&image, (0, 0), (3, 2), false, Alpha::Keep, true).expect("swapped");
         assert_eq!(&swapped.data[..4], &[5, 0, 0, 255]);
@@ -451,7 +646,7 @@ mod tests {
         let cropped =
             copy_rows(&image, (1, 1), (2, 1), false, Alpha::Keep, false).expect("cropped");
         assert_eq!(cropped.bytes_per_row, 8);
-        assert_eq!(cropped.data, vec![10, 10, 5, 155, 20, 10, 5, 155]);
+        assert_eq!(&*cropped.data, &[10, 10, 5, 155, 20, 10, 5, 155][..]);
 
         // From premultiplied rows: kept, or unpremultiplied (and never brightened
         // past what the alpha allows).
@@ -466,7 +661,7 @@ mod tests {
             false,
         )
         .expect("kept");
-        assert_eq!(kept.data, premultiplied);
+        assert_eq!(&*kept.data, &premultiplied[..]);
         let straight = copy_rows_from(
             &premultiplied,
             (3, 1),
@@ -494,5 +689,188 @@ mod tests {
 
         assert!(copy_rows(&image, (2, 0), (2, 1), false, Alpha::Keep, false).is_err());
         assert!(copy_rows(&image, (0, 0), (0, 1), false, Alpha::Keep, false).is_err());
+    }
+
+    /// A whole image already in upload form is borrowed from the source with
+    /// no allocation or copy.
+    #[test]
+    fn full_image_copy_is_zero_copy() {
+        let pixels = [
+            10u8, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+        ];
+        let rows = copy_rows_from(&pixels, (2, 2), (0, 0), (2, 2), false, Alpha::Keep, false)
+            .expect("copied");
+        assert_eq!(rows.bytes_per_row, 8);
+        assert!(matches!(&rows.data, Cow::Borrowed(_)));
+        assert_eq!(&*rows.data, &pixels[..]);
+        assert_eq!(rows.data.as_ptr(), pixels.as_ptr());
+    }
+
+    /// Cropping and flipping without a channel conversion copy each row as a
+    /// contiguous slice.
+    #[test]
+    fn row_slice_copy_handles_crops_and_flips() {
+        let image = RgbaImage::from_fn(3, 2, |x, y| {
+            image::Rgba([(x * 10) as u8, (y * 10) as u8, 5, 255])
+        });
+        let source = image.as_raw();
+        let cropped = copy_rows_from(source, (3, 2), (1, 0), (2, 2), false, Alpha::Keep, false)
+            .expect("cropped");
+        assert!(matches!(&cropped.data, Cow::Owned(_)));
+        assert_eq!(cropped.bytes_per_row, 8);
+        assert_eq!(
+            &*cropped.data,
+            &[10, 0, 5, 255, 20, 0, 5, 255, 10, 10, 5, 255, 20, 10, 5, 255,][..]
+        );
+
+        let flipped = copy_rows_from(source, (3, 2), (0, 0), (3, 2), true, Alpha::Keep, false)
+            .expect("flipped");
+        assert!(matches!(&flipped.data, Cow::Owned(_)));
+        assert_eq!(
+            &*flipped.data,
+            &[
+                0, 10, 5, 255, 10, 10, 5, 255, 20, 10, 5, 255, 0, 0, 5, 255, 10, 0, 5, 255, 20, 0,
+                5, 255,
+            ][..]
+        );
+    }
+
+    /// The conversion path keeps the exact rounding and channel-swap semantics
+    /// of the scalar reference for every alpha mode, BGRA and flip/crop.
+    #[test]
+    fn conversion_path_matches_scalar_reference() {
+        fn scalar_reference(
+            data: &[u8],
+            size: (u32, u32),
+            src: (u32, u32),
+            copy: (u32, u32),
+            flip_y: bool,
+            alpha: Alpha,
+            bgra: bool,
+        ) -> Vec<u8> {
+            let bytes_per_row = copy.0 * 4;
+            let mut out = Vec::with_capacity(bytes_per_row as usize * copy.1 as usize);
+            for r in 0..copy.1 {
+                let y = if flip_y {
+                    src.1 + copy.1 - 1 - r
+                } else {
+                    src.1 + r
+                };
+                for x in src.0..src.0 + copy.0 {
+                    let offset = ((y * size.0 + x) * 4) as usize;
+                    let mut pixel = [
+                        data[offset],
+                        data[offset + 1],
+                        data[offset + 2],
+                        data[offset + 3],
+                    ];
+                    let a = u32::from(pixel[3]);
+                    let alpha8 = pixel[3];
+                    match alpha {
+                        Alpha::Keep => {}
+                        Alpha::Premultiply => {
+                            for channel in &mut pixel[..3] {
+                                *channel = ((u32::from(*channel) * a + 127) / 255) as u8;
+                            }
+                        }
+                        Alpha::Unpremultiply => {
+                            for channel in &mut pixel[..3] {
+                                *channel = unpremultiply(*channel, alpha8);
+                            }
+                        }
+                    }
+                    if bgra {
+                        pixel.swap(0, 2);
+                    }
+                    out.extend_from_slice(&pixel);
+                }
+            }
+            out
+        }
+
+        let image = RgbaImage::from_fn(3, 2, |x, y| {
+            image::Rgba([
+                (x * 70 + 10) as u8,
+                (y * 80 + 20) as u8,
+                (x * 30 + y * 25 + 15) as u8,
+                (x * 60 + y * 50 + 55) as u8,
+            ])
+        });
+        let source = image.as_raw().as_slice();
+        let size = (3, 2);
+        for (src, copy, flip_y) in [
+            ((0, 0), (3, 2), false),
+            ((0, 0), (3, 2), true),
+            ((1, 0), (2, 2), false),
+            ((1, 0), (2, 2), true),
+        ] {
+            for alpha in [Alpha::Keep, Alpha::Premultiply, Alpha::Unpremultiply] {
+                for bgra in [false, true] {
+                    let got = copy_rows_from(source, size, src, copy, flip_y, alpha, bgra)
+                        .expect("copied");
+                    let expected = scalar_reference(source, size, src, copy, flip_y, alpha, bgra);
+                    assert_eq!(
+                        got.data.as_ref(),
+                        expected.as_slice(),
+                        "src={src:?} copy={copy:?} flip_y={flip_y} alpha={alpha:?} bgra={bgra}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The 2 × 2 sample image as PNG bytes.
+    fn sample_png() -> Vec<u8> {
+        let original = sample_rgba().as_raw().clone();
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut Cursor::new(&mut bytes))
+            .write_image(&original, 2, 2, ExtendedColorType::Rgba8)
+            .expect("the PNG encodes");
+        bytes
+    }
+
+    /// `decode_async` decodes valid bytes off the JS thread and rejects garbage.
+    #[test]
+    fn decode_async_decodes_valid_and_refuses_garbage() {
+        let original = sample_rgba().as_raw().clone();
+        let png = sample_png();
+        let bitmap = pollster::block_on(NativeImageBitmap::decode_async(png.clone()))
+            .expect("the PNG decodes");
+        assert_eq!((bitmap.width(), bitmap.height()), (2, 2));
+        assert_eq!(bitmap.rgba().expect("the pixels"), original);
+
+        let error = pollster::block_on(NativeImageBitmap::decode_async(vec![1, 2, 3]))
+            .err()
+            .expect("an error");
+        assert!(error.contains("PNG"), "the message is: {error}");
+
+        // The pool stays usable after an error.
+        let again = pollster::block_on(NativeImageBitmap::decode_async(png))
+            .expect("the PNG decodes again");
+        assert_eq!((again.width(), again.height()), (2, 2));
+    }
+
+    /// A panic in a pool job settles as an error and leaves the worker pool
+    /// alive for later decodes.
+    #[test]
+    fn a_panicking_job_reports_an_error_and_keeps_the_pool_alive() {
+        let error = pollster::block_on(decode_pool::spawn(|| -> u8 { panic!("boom in decoder") }))
+            .expect_err("a panic is an error");
+        assert!(error.contains("panicked"), "the message is: {error}");
+        assert!(error.contains("boom in decoder"), "the message is: {error}");
+
+        let bitmap = pollster::block_on(NativeImageBitmap::decode_async(sample_png()))
+            .expect("the PNG still decodes");
+        assert_eq!((bitmap.width(), bitmap.height()), (2, 2));
+    }
+
+    /// Truncated pixel data is refused instead of panicking.
+    #[test]
+    fn truncated_data_is_refused() {
+        let data = [0u8; 15];
+        let error = copy_rows_from(&data, (2, 2), (0, 0), (2, 2), false, Alpha::Keep, false)
+            .err()
+            .expect("an error");
+        assert!(error.contains("16"), "the message is: {error}");
     }
 }
