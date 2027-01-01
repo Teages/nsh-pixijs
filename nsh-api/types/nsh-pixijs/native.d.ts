@@ -94,6 +94,8 @@ export declare class NativeCanvas2D {
   stroke(): void;
   /** Measures `text` as `fillText` would draw it, in user space (the transform does not apply), as `TextMetrics` JSON: `{ width, actualBoundingBoxAscent, actualBoundingBoxDescent, actualBoundingBoxLeft, actualBoundingBoxRight, fontBoundingBoxAscent, fontBoundingBoxDescent }`. The ascent and descent are from the `textBaseline` line to the ink (positive away from it); the left and right from the `textAlign` point to the ink; the font box's from the baseline line to the font's top and bottom. `width` is the advance, letter spacing after the last glyph included. */
   measureText(text: string): string;
+  /** Measures `text` as `fillText` would draw it, in user space, as the seven `TextMetrics` numbers in order: `width`, `actualBoundingBoxAscent`, `actualBoundingBoxDescent`, `actualBoundingBoxLeft`, `actualBoundingBoxRight`, `fontBoundingBoxAscent`, `fontBoundingBoxDescent` (the values `measureText` writes as JSON, without the serialization). */
+  measureTextValues(text: string): (number)[];
   /** Fills `text` at `(x, y)` with `fillStyle`: shaped in the font, its glyphs' outlines filled under the transform, `textAlign` and `textBaseline` placing it, casting the shadow. */
   fillText(text: string, x: number, y: number): void;
   /** Strokes `text` at `(x, y)` with `strokeStyle` and the line settings, as `fillText` places it and casts the shadow. (A glyph with no outline, a color emoji, is not stroked.) */
@@ -102,6 +104,8 @@ export declare class NativeCanvas2D {
   putImageData(x: number, y: number, width: number, height: number, data: Uint8Array): void;
   /** The pixels as straight (unpremultiplied) RGBA8, rows from the top: what `getImageData` reads. Empty for a 0 × 0 canvas. */
   rgba(): Uint8Array;
+  /** The pixels of the sub-rectangle `(x, y, width, height)` as straight (unpremultiplied) RGBA8, rows from the top: what a region-only `getImageData` reads. Out-of-bounds pixels are clipped; an empty or fully out-of-bounds rectangle is empty. */
+  rgbaRect(x: number, y: number, width: number, height: number): Uint8Array;
   /** Registers a font from its bytes (a TrueType, OpenType or WOFF/WOFF2 file, or a collection), for `font` to name by family; the number of faces loaded. Throws when the bytes are no font. */
   static registerFont(bytes: Uint8Array): number;
   /** Registers a font from its bytes under the name `family` (a `FontFace`'s `family`), whatever the font calls itself: a TrueType, OpenType, WOFF or WOFF2 file, or a collection. `font` naming `family` (trimmed, case-insensitive) finds the loaded faces; the number of faces loaded. Throws when the bytes are no font. */
@@ -134,6 +138,8 @@ export declare class NativeCanvasPattern {
 export declare class NativeImageBitmap {
   /** The image of encoded `bytes` (PNG, JPEG, WebP or SVG), decoded. SVGs are rasterized at their intrinsic size with `resvg` (`nsh-core`'s `svg` feature) and their premultiplied pixels turned back to straight RGBA, as every other decoded image here holds them. */
   constructor(bytes: Uint8Array);
+  /** The image of encoded `bytes` (PNG, JPEG, WebP or SVG), decoded off the JS thread on native; resolves to the image `new` builds. */
+  static decodeAsync(bytes: Uint8Array): Promise<NativeImageBitmap>;
   /** An image of raw RGBA `data`, `width` × `height`. */
   static fromRgba(width: number, height: number, data: Uint8Array): NativeImageBitmap;
   /** Its width in pixels; 0 once closed. */
@@ -268,10 +274,14 @@ export declare class WgpuDevice {
   destroyComputePipeline(id: number): void;
   /** A render bundle: a `GPURenderBundleEncoder` made from a `GPURenderBundleEncoderDescriptor` (JSON), recording `ops` (a JSON array of the pass ops `beginRenderPass` takes), finished. Its id. */
   finishRenderBundle(descJson: string, opsJson: string): number;
+  /** A render bundle from `desc_json` (a `GPURenderBundleEncoderDescriptor`) and `ops` (the binary command stream of `src/gpu/command-stream.ts`, version 1): decoded directly into the `wgpu` encoder without JSON. */
+  finishRenderBundleBinary(descJson: string, ops: Uint8Array): number;
   /** `GPURenderBundle.destroy()`. */
   destroyRenderBundle(id: number): void;
   /** `GPUCommandEncoder.finish()`: a command encoder recording `ops` (a JSON array: `beginRenderPass` and `beginComputePass` with the pass's ops inside, and the copies), finished. The command buffer's id, to `submit`. */
   finishCommandEncoder(opsJson: string): number;
+  /** `GPUCommandEncoder.finish()` over a binary command stream (version 1, `src/gpu/command-stream.ts`), decoded directly into `wgpu` commands. */
+  finishCommandEncoderBinary(ops: Uint8Array): number;
   /** `GPUQueue.submit(commandIds)`: the command buffers `finishCommandEncoder` gave, in order; each is submitted once. Then, when `presentAfter`, `present()`: throws when there is nothing to present. */
   submit(commandIds: (number)[], presentAfter: boolean): void;
   /** `pushErrorScope(filter)`: `"validation"`, `"out-of-memory"` or `"internal"`. Until `popErrorScope`, what `wgpu` would refuse is captured (and not logged), the first error of the kind. */
