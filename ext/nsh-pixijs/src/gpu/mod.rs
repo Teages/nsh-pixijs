@@ -56,6 +56,7 @@ use convert::{
 };
 
 pub(crate) mod commands;
+pub(crate) mod commands_binary;
 pub(crate) mod convert;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1670,6 +1671,20 @@ impl WgpuDevice {
         Ok(self.bundles.alloc(Arc::new(bundle)))
     }
 
+    /// A render bundle from `desc_json` (a `GPURenderBundleEncoderDescriptor`)
+    /// and `ops` (the binary command stream of `src/gpu/command-stream.ts`,
+    /// version 1): decoded directly into the `wgpu` encoder without JSON.
+    pub fn finish_render_bundle_binary(
+        &mut self,
+        desc_json: String,
+        ops: Vec<u8>,
+    ) -> Result<u32, String> {
+        let desc: convert::RenderBundleEncoderDesc =
+            convert::parse("finishRenderBundle", &desc_json)?;
+        let bundle = commands_binary::bundle(self, &desc, &ops)?;
+        Ok(self.bundles.alloc(Arc::new(bundle)))
+    }
+
     /// `GPURenderBundle.destroy()`.
     pub fn destroy_render_bundle(&mut self, id: u32) {
         self.bundles.remove(id);
@@ -1683,6 +1698,13 @@ impl WgpuDevice {
     /// `submit`.
     pub fn finish_command_encoder(&mut self, ops_json: String) -> Result<u32, String> {
         let buffer = commands::encode(self, &ops_json)?;
+        Ok(self.commands.alloc(buffer))
+    }
+
+    /// `GPUCommandEncoder.finish()` over a binary command stream (version 1,
+    /// `src/gpu/command-stream.ts`), decoded directly into `wgpu` commands.
+    pub fn finish_command_encoder_binary(&mut self, ops: Vec<u8>) -> Result<u32, String> {
+        let buffer = commands_binary::encode(self, &ops)?;
         Ok(self.commands.alloc(buffer))
     }
 

@@ -2,8 +2,9 @@
 // host's device (`HostGpuDevice`, the Rust bridge `WgpuDevice`). Each
 // resource PixiJS makes is made on the host and named by the id it gives
 // back; each descriptor crosses as the JSON `serialize.ts` writes; each
-// command batch as a JSON array of ops recorded by the encoders below and
-// encoded by the host on `finish()`.
+// command batch as the compact binary command stream of `command-stream.ts`
+// (or the legacy JSON array of ops on hosts without the binary finish
+// methods), decoded by the host on `finish()`.
 //
 // What a browser's device does that the host cannot, the proxy says so by
 // throwing (a validation error, as a browser's would report) rather than
@@ -19,6 +20,43 @@
 /// <reference path="./webgpu.d.ts" />
 import type { HostGpuDevice as AnyHostDevice, HostGpuBackend, HostGpuDevice } from './backend'
 import type { FinalizationRegistryFactory, ReclaimKindId } from './finalizer'
+import {
+  ASPECT_ALL,
+  ASPECT_DEPTH_ONLY,
+  ASPECT_STENCIL_ONLY,
+  BEGIN_COMPUTE_PASS,
+  BEGIN_RENDER_PASS,
+  BinaryCommandWriter,
+  COPY_BUFFER_TO_BUFFER,
+  COPY_BUFFER_TO_TEXTURE,
+  COPY_TEXTURE_TO_BUFFER,
+  COPY_TEXTURE_TO_TEXTURE,
+  DISPATCH_WORKGROUPS,
+  DISPATCH_WORKGROUPS_INDIRECT,
+  DRAW,
+  DRAW_INDEXED,
+  DRAW_INDEXED_INDIRECT,
+  DRAW_INDIRECT,
+  END_PASS,
+  EXECUTE_BUNDLES,
+  LOAD_CLEAR,
+  LOAD_DISCARD,
+  LOAD_LOAD,
+  LOAD_MISSING,
+  SET_BIND_GROUP,
+  SET_BLEND_CONSTANT,
+  SET_COMPUTE_BIND_GROUP,
+  SET_COMPUTE_PIPELINE,
+  SET_INDEX_BUFFER,
+  SET_PIPELINE,
+  SET_SCISSOR_RECT,
+  SET_STENCIL_REFERENCE,
+  SET_VERTEX_BUFFER,
+  SET_VIEWPORT,
+  STORE_DISCARD,
+  STORE_MISSING,
+  STORE_STORE,
+} from './command-stream'
 import { BUFFER_USAGE_MASK, TEXTURE_USAGE_MASK } from './constants'
 import { RECLAIM_FLUSH_THRESHOLD, ReclaimKind, ResourceReclaimer } from './finalizer'
 import * as json from './serialize'
@@ -68,6 +106,137 @@ function wholeNumber(value: number, what: string, min = 0): number {
     throw new GpuError(`${what}: expected a whole number of at least ${min}, got ${value}`)
   }
   return value
+}
+
+/** A whole number that fits the wire format's `u32`. */
+function u32Value(value: number, what: string): number {
+  const number = wholeNumber(value, what)
+  if (number > 0xFFFF_FFFF)
+    throw new GpuError(`${what}: expected a 32-bit whole number, got ${number}`)
+  return number
+}
+
+/** A signed whole number that fits the wire format's `i32`. */
+function i32Value(value: number, what: string): number {
+  if (!Number.isInteger(value) || value < -0x8000_0000 || value > 0x7FFF_FFFF)
+    throw new GpuError(`${what}: expected a signed 32-bit whole number, got ${value}`)
+  return value
+}
+
+function writeColor(writer: BinaryCommandWriter, value: GPUColor): void {
+  if (typeof value === 'object' && value !== null && Symbol.iterator in value) {
+    const iterator = (value as Iterable<number>)[Symbol.iterator]()
+    const r = iterator.next()
+    const g = iterator.next()
+    const b = iterator.next()
+    const a = iterator.next()
+    writer.f64(Number(r.value)).f64(Number(g.value)).f64(Number(b.value)).f64(a.done
+      ? 1
+      : Number(a.value))
+    return
+  }
+  const { r, g, b, a = 1 } = value as { r: number, g: number, b: number, a?: number }
+  writer.f64(r).f64(g).f64(b).f64(a)
+}
+
+/** Writes a `GPUExtent3D` as its three normalized dimensions (`width × height × depthOrArrayLayers`). */
+function writeExtent(writer: BinaryCommandWriter, size: GPUExtent3D): void {
+  let width: number
+  let height = 1
+  let depth = 1
+  if (typeof size === 'number') {
+    width = size
+  }
+  else if (typeof size === 'object' && size !== null && Symbol.iterator in size) {
+    const iterator = (size as Iterable<number>)[Symbol.iterator]()
+    const w = iterator.next()
+    const h = iterator.next()
+    const d = iterator.next()
+    width = w.value
+    if (!h.done)
+      height = h.value
+    if (!d.done)
+      depth = d.value
+    if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height))
+      throw new TypeError(`an extent is one to three whole numbers, not [${width}, ${height}, ${depth}]`)
+  }
+  else {
+    const extent = size as { width: number, height?: number, depthOrArrayLayers?: number }
+    width = extent.width
+    height = extent.height ?? 1
+    depth = extent.depthOrArrayLayers ?? 1
+    if (!Number.isInteger(width) || width <= 0)
+      throw new TypeError(`an extent's width is a whole number above zero, not ${String(width)}`)
+  }
+  writer.u32(u32Value(width, 'copySize.width')).u32(u32Value(height, 'copySize.height')).u32(u32Value(depth, 'copySize.depthOrArrayLayers'))
+}
+
+/** Writes a `GPUOrigin3D` as three `u32`s (omitted components are 0). */
+function writeOrigin(writer: BinaryCommandWriter, at: GPUOrigin3D | undefined): void {
+  let x = 0
+  let y = 0
+  let z = 0
+  if (at !== undefined) {
+    if (typeof at === 'object' && at !== null && Symbol.iterator in at) {
+      const iterator = (at as Iterable<number>)[Symbol.iterator]()
+      const vx = iterator.next()
+      const vy = iterator.next()
+      const vz = iterator.next()
+      if (!vx.done)
+        x = vx.value
+      if (!vy.done)
+        y = vy.value
+      if (!vz.done)
+        z = vz.value
+    }
+    else {
+      const origin = at as { x?: number, y?: number, z?: number }
+      x = origin.x ?? 0
+      y = origin.y ?? 0
+      z = origin.z ?? 0
+    }
+  }
+  writer.u32(u32Value(x, 'origin.x')).u32(u32Value(y, 'origin.y')).u32(u32Value(z, 'origin.z'))
+}
+
+function writeOptionalU32(writer: BinaryCommandWriter, value: number | null | undefined, what: string): void {
+  if (value === undefined || value === null) {
+    writer.u8(0)
+    return
+  }
+  writer.u8(1).u32(u32Value(value, what))
+}
+
+function aspectCode(aspect: GPUImageCopyTexture['aspect'] | null | undefined, what: string): number {
+  if (aspect === undefined || aspect === null || aspect === 'all')
+    return ASPECT_ALL
+  if (aspect === 'stencil-only')
+    return ASPECT_STENCIL_ONLY
+  if (aspect === 'depth-only')
+    return ASPECT_DEPTH_ONLY
+  throw new GpuError(`${what}: unknown texture aspect \`${String(aspect)}\``)
+}
+
+function binaryLoadOp(value: GPULoadOp | null | undefined, what: string): number {
+  if (value === undefined || value === null)
+    return LOAD_MISSING
+  if (value === 'clear')
+    return LOAD_CLEAR
+  if (value === 'load')
+    return LOAD_LOAD
+  if (value === 'discard')
+    return LOAD_DISCARD
+  throw new GpuError(`${what}: unknown load op \`${String(value)}\``)
+}
+
+function binaryStoreOp(value: GPUStoreOp | null | undefined, what: string): number {
+  if (value === undefined || value === null)
+    return STORE_MISSING
+  if (value === 'store')
+    return STORE_STORE
+  if (value === 'discard')
+    return STORE_DISCARD
+  throw new GpuError(`${what}: unknown store op \`${String(value)}\``)
 }
 
 // --- Buffers -------------------------------------------------------------------------------------
@@ -432,17 +601,30 @@ export class GpuCommandBuffer implements globalThis.GPUCommandBuffer {
 
 /** The pass commands a render pass and a render bundle encoder both record, as ops of the bridge. */
 abstract class PassRecorder {
-  /** The pass ops so far, as the bridge reads them. */
-  readonly ops: Record<string, unknown>[] = []
+  /** The legacy JSON pass ops (only kept when the host has no binary finish method). */
+  readonly ops?: Record<string, unknown>[]
+  /** The pooled binary stream writer; undefined on the legacy JSON path. */
+  protected readonly writer: BinaryCommandWriter | undefined
   protected ended = false
+
+  protected constructor(writer?: BinaryCommandWriter) {
+    this.writer = writer
+    if (writer === undefined)
+      this.ops = []
+  }
 
   protected abstract live(what: string): void
 
   setPipeline(pipeline: GPURenderPipeline): void {
     this.live('setPipeline')
-    this.ops.push({
+    const id = json.idOf(pipeline, 'setPipeline.pipeline')
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_PIPELINE).u32(id)
+      return
+    }
+    this.ops!.push({
       op: 'setPipeline',
-      pipeline: json.idOf(pipeline, 'setPipeline.pipeline'),
+      pipeline: id,
     })
   }
 
@@ -452,14 +634,42 @@ abstract class PassRecorder {
     if (bindGroup === null) {
       throw new GpuError('setBindGroup(null): the bridge cannot unbind a group; bind another', 'unsupported')
     }
-    this.ops.push({
+    const id = json.idOf(bindGroup, 'setBindGroup.bindGroup')
+    if (this.writer !== undefined) {
+      this.writeBindGroup(index, id, dynamicOffsets)
+      return
+    }
+    this.ops!.push({
       op: 'setBindGroup',
       index,
-      bindGroup: json.idOf(bindGroup, 'setBindGroup.bindGroup'),
+      bindGroup: id,
       dynamicOffsets: dynamicOffsets === undefined
         ? []
         : [...dynamicOffsets].map(offset => wholeNumber(offset, 'setBindGroup.dynamicOffsets')),
     })
+  }
+
+  protected writeBindGroup(index: number, bindGroup: number, dynamicOffsets?: Iterable<number>): void {
+    const writer = this.writer!
+    const start = writer.size
+    try {
+      writer.u8(SET_BIND_GROUP).u32(index).u32(bindGroup)
+      const countAt = writer.reserveU16()
+      let count = 0
+      if (dynamicOffsets !== undefined) {
+        for (const offset of dynamicOffsets) {
+          if (count === 0xFFFF)
+            throw new GpuError('setBindGroup: too many dynamic offsets')
+          writer.u32(u32Value(offset, 'setBindGroup.dynamicOffsets'))
+          count += 1
+        }
+      }
+      writer.patchU16(countAt, count)
+    }
+    catch (error) {
+      writer.truncate(start)
+      throw error
+    }
   }
 
   setVertexBuffer(slot: number, buffer: GPUBuffer | null, offset = 0, size?: number): void {
@@ -468,14 +678,25 @@ abstract class PassRecorder {
     if (buffer === null) {
       throw new GpuError('setVertexBuffer(slot, null): the bridge cannot unbind a vertex buffer', 'unsupported')
     }
-    this.ops.push({
+    const id = json.idOf(buffer, 'setVertexBuffer.buffer')
+    const offsetValue = wholeNumber(offset, 'setVertexBuffer.offset')
+    const sizeValue = size === undefined
+      ? undefined
+      : wholeNumber(size, 'setVertexBuffer.size')
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_VERTEX_BUFFER).u32(slot).u32(id).f64(offsetValue)
+      if (sizeValue === undefined)
+        this.writer.u8(0)
+      else
+        this.writer.u8(1).f64(sizeValue)
+      return
+    }
+    this.ops!.push({
       op: 'setVertexBuffer',
       slot,
-      buffer: json.idOf(buffer, 'setVertexBuffer.buffer'),
-      offset: wholeNumber(offset, 'setVertexBuffer.offset'),
-      size: size === undefined
-        ? null
-        : wholeNumber(size, 'setVertexBuffer.size'),
+      buffer: id,
+      offset: offsetValue,
+      size: sizeValue ?? null,
     })
   }
 
@@ -484,55 +705,98 @@ abstract class PassRecorder {
     if (indexFormat !== 'uint16' && indexFormat !== 'uint32') {
       throw new GpuError(`setIndexBuffer: the index format is "uint16" or "uint32", not ${indexFormat}`)
     }
-    this.ops.push({
+    const id = json.idOf(buffer, 'setIndexBuffer.buffer')
+    const offsetValue = wholeNumber(offset, 'setIndexBuffer.offset')
+    const sizeValue = size === undefined
+      ? undefined
+      : wholeNumber(size, 'setIndexBuffer.size')
+    if (this.writer !== undefined) {
+      const formatByte = indexFormat === 'uint16'
+        ? 0
+        : 1
+      this.writer.u8(SET_INDEX_BUFFER).u32(id).u8(formatByte).f64(offsetValue)
+      if (sizeValue === undefined)
+        this.writer.u8(0)
+      else
+        this.writer.u8(1).f64(sizeValue)
+      return
+    }
+    this.ops!.push({
       op: 'setIndexBuffer',
-      buffer: json.idOf(buffer, 'setIndexBuffer.buffer'),
+      buffer: id,
       format: indexFormat,
-      offset: wholeNumber(offset, 'setIndexBuffer.offset'),
-      size: size === undefined
-        ? null
-        : wholeNumber(size, 'setIndexBuffer.size'),
+      offset: offsetValue,
+      size: sizeValue ?? null,
     })
   }
 
   draw(vertexCount: number, instanceCount = 1, firstVertex = 0, firstInstance = 0): void {
     this.live('draw')
-    this.ops.push({
+    const vertexCountValue = wholeNumber(vertexCount, 'draw.vertexCount')
+    const instanceCountValue = wholeNumber(instanceCount, 'draw.instanceCount')
+    const firstVertexValue = wholeNumber(firstVertex, 'draw.firstVertex')
+    const firstInstanceValue = wholeNumber(firstInstance, 'draw.firstInstance')
+    if (this.writer !== undefined) {
+      this.writer.u8(DRAW).u32(vertexCountValue).u32(instanceCountValue).u32(firstVertexValue).u32(firstInstanceValue)
+      return
+    }
+    this.ops!.push({
       op: 'draw',
-      vertexCount: wholeNumber(vertexCount, 'draw.vertexCount'),
-      instanceCount: wholeNumber(instanceCount, 'draw.instanceCount'),
-      firstVertex: wholeNumber(firstVertex, 'draw.firstVertex'),
-      firstInstance: wholeNumber(firstInstance, 'draw.firstInstance'),
+      vertexCount: vertexCountValue,
+      instanceCount: instanceCountValue,
+      firstVertex: firstVertexValue,
+      firstInstance: firstInstanceValue,
     })
   }
 
   drawIndexed(indexCount: number, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0): void {
     this.live('drawIndexed')
-    this.ops.push({
+    const indexCountValue = wholeNumber(indexCount, 'drawIndexed.indexCount')
+    const instanceCountValue = wholeNumber(instanceCount, 'drawIndexed.instanceCount')
+    const firstIndexValue = wholeNumber(firstIndex, 'drawIndexed.firstIndex')
+    const baseVertexValue = i32Value(baseVertex, 'drawIndexed.baseVertex')
+    const firstInstanceValue = wholeNumber(firstInstance, 'drawIndexed.firstInstance')
+    if (this.writer !== undefined) {
+      this.writer.u8(DRAW_INDEXED).u32(indexCountValue).u32(instanceCountValue).u32(firstIndexValue).i32(baseVertexValue).u32(firstInstanceValue)
+      return
+    }
+    this.ops!.push({
       op: 'drawIndexed',
-      indexCount: wholeNumber(indexCount, 'drawIndexed.indexCount'),
-      instanceCount: wholeNumber(instanceCount, 'drawIndexed.instanceCount'),
-      firstIndex: wholeNumber(firstIndex, 'drawIndexed.firstIndex'),
-      baseVertex: wholeNumber(baseVertex, 'drawIndexed.baseVertex'),
-      firstInstance: wholeNumber(firstInstance, 'drawIndexed.firstInstance'),
+      indexCount: indexCountValue,
+      instanceCount: instanceCountValue,
+      firstIndex: firstIndexValue,
+      baseVertex: baseVertexValue,
+      firstInstance: firstInstanceValue,
     })
   }
 
   drawIndirect(indirectBuffer: GPUBuffer, indirectOffset = 0): void {
     this.live('drawIndirect')
-    this.ops.push({
+    const id = json.idOf(indirectBuffer, 'drawIndirect.indirectBuffer')
+    const offset = wholeNumber(indirectOffset, 'drawIndirect.indirectOffset')
+    if (this.writer !== undefined) {
+      this.writer.u8(DRAW_INDIRECT).u32(id).f64(offset)
+      return
+    }
+    this.ops!.push({
       op: 'drawIndirect',
-      indirectBuffer: json.idOf(indirectBuffer, 'drawIndirect.indirectBuffer'),
-      indirectOffset: wholeNumber(indirectOffset, 'drawIndirect.indirectOffset'),
+      indirectBuffer: id,
+      indirectOffset: offset,
     })
   }
 
   drawIndexedIndirect(indirectBuffer: GPUBuffer, indirectOffset = 0): void {
     this.live('drawIndexedIndirect')
-    this.ops.push({
+    const id = json.idOf(indirectBuffer, 'drawIndexedIndirect.indirectBuffer')
+    const offset = wholeNumber(indirectOffset, 'drawIndexedIndirect.indirectOffset')
+    if (this.writer !== undefined) {
+      this.writer.u8(DRAW_INDEXED_INDIRECT).u32(id).f64(offset)
+      return
+    }
+    this.ops!.push({
       op: 'drawIndexedIndirect',
-      indirectBuffer: json.idOf(indirectBuffer, 'drawIndexedIndirect.indirectBuffer'),
-      indirectOffset: wholeNumber(indirectOffset, 'drawIndexedIndirect.indirectOffset'),
+      indirectBuffer: id,
+      indirectOffset: offset,
     })
   }
 
@@ -547,8 +811,9 @@ export class GpuRenderPassEncoder extends PassRecorder implements globalThis.GPU
   constructor(
     label: string | null | undefined,
     private readonly close: () => void,
+    writer?: BinaryCommandWriter,
   ) {
-    super()
+    super(writer)
     this.label = label ?? null
   }
 
@@ -562,7 +827,11 @@ export class GpuRenderPassEncoder extends PassRecorder implements globalThis.GPU
     if (minDepth !== 0 || maxDepth !== 1) {
       throw new GpuError(`setViewport: depth bounds other than 0..1 are not supported (got ${minDepth}..${maxDepth})`, 'unsupported')
     }
-    this.ops.push({
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_VIEWPORT).f32(x).f32(y).f32(width).f32(height).f32(minDepth).f32(maxDepth)
+      return
+    }
+    this.ops!.push({
       op: 'setViewport',
       x,
       y,
@@ -573,26 +842,44 @@ export class GpuRenderPassEncoder extends PassRecorder implements globalThis.GPU
 
   setScissorRect(x: number, y: number, width: number, height: number): void {
     this.live('setScissorRect')
-    this.ops.push({
+    const xValue = wholeNumber(x, 'setScissorRect.x')
+    const yValue = wholeNumber(y, 'setScissorRect.y')
+    const widthValue = wholeNumber(width, 'setScissorRect.width')
+    const heightValue = wholeNumber(height, 'setScissorRect.height')
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_SCISSOR_RECT).u32(xValue).u32(yValue).u32(widthValue).u32(heightValue)
+      return
+    }
+    this.ops!.push({
       op: 'setScissorRect',
-      x: wholeNumber(x, 'setScissorRect.x'),
-      y: wholeNumber(y, 'setScissorRect.y'),
-      width: wholeNumber(width, 'setScissorRect.width'),
-      height: wholeNumber(height, 'setScissorRect.height'),
+      x: xValue,
+      y: yValue,
+      width: widthValue,
+      height: heightValue,
     })
   }
 
   setStencilReference(reference: number): void {
     this.live('setStencilReference')
-    this.ops.push({
+    const referenceValue = wholeNumber(reference, 'setStencilReference.reference')
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_STENCIL_REFERENCE).u32(referenceValue)
+      return
+    }
+    this.ops!.push({
       op: 'setStencilReference',
-      reference: wholeNumber(reference, 'setStencilReference.reference'),
+      reference: referenceValue,
     })
   }
 
   setBlendConstant(color: GPUColor): void {
     this.live('setBlendConstant')
-    this.ops.push({
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_BLEND_CONSTANT)
+      writeColor(this.writer, color)
+      return
+    }
+    this.ops!.push({
       op: 'setBlendConstant',
       color: json.color(color),
     })
@@ -600,7 +887,26 @@ export class GpuRenderPassEncoder extends PassRecorder implements globalThis.GPU
 
   executeBundles(bundles: Iterable<GPURenderBundle>): void {
     this.live('executeBundles')
-    this.ops.push({
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      try {
+        writer.u8(EXECUTE_BUNDLES)
+        const countAt = writer.reserveU32()
+        let count = 0
+        for (const bundle of bundles) {
+          writer.u32(json.idOf(bundle, 'executeBundles.bundles'))
+          count += 1
+        }
+        writer.patchU32(countAt, count)
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+      return
+    }
+    this.ops!.push({
       op: 'executeBundles',
       bundles: [...bundles].map(bundle => json.idOf(bundle, 'executeBundles.bundles')),
     })
@@ -609,6 +915,7 @@ export class GpuRenderPassEncoder extends PassRecorder implements globalThis.GPU
   end(): void {
     this.live('end')
     this.ended = true
+    this.writer?.u8(END_PASS)
     this.close()
   }
 }
@@ -616,11 +923,16 @@ export class GpuRenderPassEncoder extends PassRecorder implements globalThis.GPU
 /** A compute pass. */
 export class GpuComputePassEncoder implements globalThis.GPUComputePassEncoder {
   label: string | null
-  readonly ops: Record<string, unknown>[] = []
+  /** The legacy JSON pass ops (only kept when the host has no binary finish method). */
+  readonly ops?: Record<string, unknown>[]
+  private readonly writer: BinaryCommandWriter | undefined
   private ended = false
 
-  constructor(label: string | null | undefined, private readonly close: () => void) {
+  constructor(label: string | null | undefined, private readonly close: () => void, writer?: BinaryCommandWriter) {
     this.label = label ?? null
+    this.writer = writer
+    if (writer === undefined)
+      this.ops = []
   }
 
   private live(what: string): void {
@@ -630,9 +942,14 @@ export class GpuComputePassEncoder implements globalThis.GPUComputePassEncoder {
 
   setPipeline(pipeline: GPUComputePipeline): void {
     this.live('setPipeline')
-    this.ops.push({
+    const id = json.idOf(pipeline, 'setPipeline.pipeline')
+    if (this.writer !== undefined) {
+      this.writer.u8(SET_COMPUTE_PIPELINE).u32(id)
+      return
+    }
+    this.ops!.push({
       op: 'setPipeline',
-      pipeline: json.idOf(pipeline, 'setPipeline.pipeline'),
+      pipeline: id,
     })
   }
 
@@ -642,10 +959,34 @@ export class GpuComputePassEncoder implements globalThis.GPUComputePassEncoder {
     if (bindGroup === null) {
       throw new GpuError('setBindGroup(null): the bridge cannot unbind a group; bind another', 'unsupported')
     }
-    this.ops.push({
+    const id = json.idOf(bindGroup, 'setBindGroup.bindGroup')
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      try {
+        writer.u8(SET_COMPUTE_BIND_GROUP).u32(index).u32(id)
+        const countAt = writer.reserveU16()
+        let count = 0
+        if (dynamicOffsets !== undefined) {
+          for (const offset of dynamicOffsets) {
+            if (count === 0xFFFF)
+              throw new GpuError('setBindGroup: too many dynamic offsets')
+            writer.u32(u32Value(offset, 'setBindGroup.dynamicOffsets'))
+            count += 1
+          }
+        }
+        writer.patchU16(countAt, count)
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+      return
+    }
+    this.ops!.push({
       op: 'setBindGroup',
       index,
-      bindGroup: json.idOf(bindGroup, 'setBindGroup.bindGroup'),
+      bindGroup: id,
       dynamicOffsets: dynamicOffsets === undefined
         ? []
         : [...dynamicOffsets],
@@ -654,20 +995,33 @@ export class GpuComputePassEncoder implements globalThis.GPUComputePassEncoder {
 
   dispatchWorkgroups(x: number, y = 1, z = 1): void {
     this.live('dispatchWorkgroups')
-    this.ops.push({
+    const xValue = wholeNumber(x, 'dispatchWorkgroups.x')
+    const yValue = wholeNumber(y, 'dispatchWorkgroups.y')
+    const zValue = wholeNumber(z, 'dispatchWorkgroups.z')
+    if (this.writer !== undefined) {
+      this.writer.u8(DISPATCH_WORKGROUPS).u32(xValue).u32(yValue).u32(zValue)
+      return
+    }
+    this.ops!.push({
       op: 'dispatchWorkgroups',
-      x: wholeNumber(x, 'dispatchWorkgroups.x'),
-      y: wholeNumber(y, 'dispatchWorkgroups.y'),
-      z: wholeNumber(z, 'dispatchWorkgroups.z'),
+      x: xValue,
+      y: yValue,
+      z: zValue,
     })
   }
 
   dispatchWorkgroupsIndirect(indirectBuffer: GPUBuffer, indirectOffset = 0): void {
     this.live('dispatchWorkgroupsIndirect')
-    this.ops.push({
+    const id = json.idOf(indirectBuffer, 'dispatchWorkgroupsIndirect.indirectBuffer')
+    const offset = wholeNumber(indirectOffset, 'dispatchWorkgroupsIndirect.indirectOffset')
+    if (this.writer !== undefined) {
+      this.writer.u8(DISPATCH_WORKGROUPS_INDIRECT).u32(id).f64(offset)
+      return
+    }
+    this.ops!.push({
       op: 'dispatchWorkgroupsIndirect',
-      indirectBuffer: json.idOf(indirectBuffer, 'dispatchWorkgroupsIndirect.indirectBuffer'),
-      indirectOffset: wholeNumber(indirectOffset, 'dispatchWorkgroupsIndirect.indirectOffset'),
+      indirectBuffer: id,
+      indirectOffset: offset,
     })
   }
 
@@ -678,6 +1032,7 @@ export class GpuComputePassEncoder implements globalThis.GPUComputePassEncoder {
   end(): void {
     this.live('end')
     this.ended = true
+    this.writer?.u8(END_PASS)
     this.close()
   }
 }
@@ -691,7 +1046,9 @@ export class GpuRenderBundleEncoder extends PassRecorder implements globalThis.G
     private readonly device: GpuDevice,
     private readonly descriptor: GPURenderBundleEncoderDescriptor,
   ) {
-    super()
+    super(typeof device.host.finishRenderBundleBinary === 'function'
+      ? device.acquireCommandWriter()
+      : undefined)
     this.label = descriptor.label ?? null
   }
 
@@ -703,32 +1060,143 @@ export class GpuRenderBundleEncoder extends PassRecorder implements globalThis.G
   finish(descriptor?: GPURenderBundleDescriptor): GPURenderBundle {
     this.live('finish')
     this.finished = true
-    const id = onHost(() => this.device.host.finishRenderBundle(
-      json.renderBundleEncoderDescriptor(this.descriptor),
-      JSON.stringify(this.ops),
-    ))
-    return new GpuRenderBundle(id, this.device, descriptor?.label ?? this.label)
+    const descJson = json.renderBundleEncoderDescriptor(this.descriptor)
+    const label = descriptor?.label ?? this.label
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      try {
+        writer.u8(END_PASS)
+        const id = onHost(() => this.device.host.finishRenderBundleBinary!(descJson, writer.bytes()))
+        return new GpuRenderBundle(id, this.device, label)
+      }
+      finally {
+        this.device.releaseCommandWriter(writer)
+      }
+    }
+    const id = onHost(() => this.device.host.finishRenderBundle(descJson, JSON.stringify(this.ops)))
+    return new GpuRenderBundle(id, this.device, label)
   }
 }
 
-/** A command encoder: its passes and copies as ops, encoded by the host on `finish()`. */
+/** A command encoder: its passes and copies as a binary stream (or legacy JSON ops), encoded by the host on `finish()`. */
 export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
   label: string | null
-  private readonly ops: Record<string, unknown>[] = []
+  /** The legacy JSON ops (only kept when the host has no binary finish method). */
+  private readonly ops?: Record<string, unknown>[]
+  private readonly writer: BinaryCommandWriter | undefined
   private openPass: { end: () => void } | undefined
   private finished = false
   /** Whether a copy of the encoder wrote into the surface's back buffer. */
   private copiedIntoSurface = false
+  /** Whether a render pass of the encoder drew into a surface view. */
+  private touchesSurfaceFromPasses = false
 
   constructor(
     label: string | null | undefined,
     private readonly device: GpuDevice,
   ) {
     this.label = label ?? null
+    this.writer = typeof device.host.finishCommandEncoderBinary === 'function'
+      ? device.acquireCommandWriter()
+      : undefined
+    if (this.writer === undefined)
+      this.ops = []
   }
 
   beginRenderPass(descriptor: GPURenderPassDescriptor): GPURenderPassEncoder {
     this.ready('beginRenderPass')
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      let touches = false
+      try {
+        writer.u8(BEGIN_RENDER_PASS)
+        const depth = descriptor.depthStencilAttachment
+        const depthFlag = depth === undefined
+          ? 0
+          : 1
+        writer.u8(depthFlag)
+        const attachments = descriptor.colorAttachments
+        if (attachments.length > 0xFF)
+          throw new GpuError('beginRenderPass: at most 255 color attachments')
+        writer.u8(attachments.length)
+        for (let index = 0; index < attachments.length; index += 1) {
+          const attachment = attachments[index]
+          if (attachment === null || attachment === undefined) {
+            writer.u8(0)
+            continue
+          }
+          writer.u8(1)
+          const viewId = json.idOf(attachment.view, `colorAttachments[${index}].view`)
+          const resolveId = attachment.resolveTarget === undefined
+            ? 0
+            : json.idOf(attachment.resolveTarget, `colorAttachments[${index}].resolveTarget`)
+          writer.u32(viewId).u32(resolveId)
+          if (this.device.isSurfaceView(viewId) || (resolveId !== 0 && this.device.isSurfaceView(resolveId)))
+            touches = true
+          if (attachment.depthSlice === undefined) {
+            writer.u8(0)
+          }
+          else {
+            writer.u8(1).u32(u32Value(attachment.depthSlice, `colorAttachments[${index}].depthSlice`))
+          }
+          const load = binaryLoadOp(attachment.loadOp, `color attachment ${index}`)
+          const store = binaryStoreOp(attachment.storeOp, `color attachment ${index}`)
+          writer.u8(load).u8(store)
+          if (load === LOAD_CLEAR || load === LOAD_DISCARD) {
+            if (attachment.clearValue === undefined)
+              writer.f64(0).f64(0).f64(0).f64(0)
+            else
+              writeColor(writer, attachment.clearValue)
+          }
+        }
+        if (depth !== undefined) {
+          writer.u32(json.idOf(depth.view, 'depthStencilAttachment.view'))
+          const depthLoad = binaryLoadOp(depth.depthLoadOp, 'depth-stencil attachment')
+          const depthStore = binaryStoreOp(depth.depthStoreOp, 'depth-stencil attachment')
+          const stencilLoad = binaryLoadOp(depth.stencilLoadOp, 'depth-stencil attachment')
+          const stencilStore = binaryStoreOp(depth.stencilStoreOp, 'depth-stencil attachment')
+          let flags = 0
+          let flags2 = 0
+          if (depthLoad !== LOAD_MISSING)
+            flags |= 1
+          if (depthLoad === LOAD_LOAD)
+            flags |= 2
+          if (depthStore !== STORE_MISSING)
+            flags |= 4
+          if (depthStore === STORE_DISCARD)
+            flags |= 8
+          if (depth.depthReadOnly ?? false)
+            flags |= 16
+          if (stencilLoad !== LOAD_MISSING)
+            flags |= 32
+          if (stencilLoad === LOAD_LOAD)
+            flags |= 64
+          if (stencilStore !== STORE_MISSING)
+            flags |= 128
+          if (stencilStore === STORE_DISCARD)
+            flags2 |= 1
+          if (depth.stencilReadOnly ?? false)
+            flags2 |= 2
+          writer.u8(flags).u8(flags2)
+          if ((flags & 1) !== 0 && (flags & 2) === 0)
+            writer.f32(depth.depthClearValue ?? 1)
+          if ((flags & 32) !== 0 && (flags & 64) === 0)
+            writer.u32(u32Value(depth.stencilClearValue ?? 0, 'depthStencilAttachment.stencilClearValue'))
+        }
+        const encoder = new GpuRenderPassEncoder(descriptor.label, () => {
+          this.openPass = undefined
+        }, writer)
+        if (touches)
+          this.touchesSurfaceFromPasses = true
+        this.openPass = encoder
+        return encoder
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+    }
     const pass: Record<string, unknown> = {
       op: 'beginRenderPass',
       label: typeof descriptor.label === 'string'
@@ -768,14 +1236,23 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
     const encoder = new GpuRenderPassEncoder(descriptor.label, () => {
       this.openPass = undefined
     })
-    pass.ops = encoder.ops
-    this.ops.push(pass)
+    pass.ops = encoder.ops!
+    this.ops!.push(pass)
     this.openPass = encoder
     return encoder
   }
 
   beginComputePass(descriptor?: GPUComputePassDescriptor): GPUComputePassEncoder {
     this.ready('beginComputePass')
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      writer.u8(BEGIN_COMPUTE_PASS)
+      const encoder = new GpuComputePassEncoder(descriptor?.label, () => {
+        this.openPass = undefined
+      }, writer)
+      this.openPass = encoder
+      return encoder
+    }
     const pass: Record<string, unknown> = {
       op: 'beginComputePass',
       label: typeof descriptor?.label === 'string'
@@ -786,15 +1263,32 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
     const encoder = new GpuComputePassEncoder(descriptor?.label, () => {
       this.openPass = undefined
     })
-    pass.ops = encoder.ops
-    this.ops.push(pass)
+    pass.ops = encoder.ops!
+    this.ops!.push(pass)
     this.openPass = encoder
     return encoder
   }
 
   copyBufferToBuffer(source: GPUBuffer, sourceOffset: number, destination: GPUBuffer, destinationOffset: number, size: number): void {
     this.ready('copyBufferToBuffer')
-    this.ops.push({
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      try {
+        const sourceId = json.idOf(source, 'copyBufferToBuffer.source')
+        const destinationId = json.idOf(destination, 'copyBufferToBuffer.destination')
+        const sizeValue = wholeNumber(size, 'copyBufferToBuffer.size', 1)
+        const sourceOffsetValue = wholeNumber(sourceOffset, 'copyBufferToBuffer.sourceOffset')
+        const destinationOffsetValue = wholeNumber(destinationOffset, 'copyBufferToBuffer.destinationOffset')
+        writer.u8(COPY_BUFFER_TO_BUFFER).u32(sourceId).f64(sourceOffsetValue).u32(destinationId).f64(destinationOffsetValue).f64(sizeValue)
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+      return
+    }
+    this.ops!.push({
       op: 'copyBufferToBuffer',
       source: json.idOf(source, 'copyBufferToBuffer.source'),
       destination: json.idOf(destination, 'copyBufferToBuffer.destination'),
@@ -806,7 +1300,24 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
 
   copyBufferToTexture(source: GPUImageCopyBuffer, destination: GPUImageCopyTexture, copySize: GPUExtent3D): void {
     this.ready('copyBufferToTexture')
-    this.ops.push({
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      try {
+        writer.u8(COPY_BUFFER_TO_TEXTURE)
+        this.writeCopyBuffer(source, 'copyBufferToTexture.source')
+        if (this.device.isSurfaceTexture(destination.texture))
+          this.copiedIntoSurface = true
+        this.writeCopyTexture(destination, 'copyBufferToTexture.destination')
+        writeExtent(writer, copySize)
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+      return
+    }
+    this.ops!.push({
       op: 'copyBufferToTexture',
       source: json.imageCopyBuffer(source, 'copyBufferToTexture.source'),
       destination: this.copiedTexture(destination, 'copyBufferToTexture.destination', true),
@@ -816,7 +1327,22 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
 
   copyTextureToBuffer(source: GPUImageCopyTexture, destination: GPUImageCopyBuffer, copySize: GPUExtent3D): void {
     this.ready('copyTextureToBuffer')
-    this.ops.push({
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      try {
+        writer.u8(COPY_TEXTURE_TO_BUFFER)
+        this.writeCopyTexture(source, 'copyTextureToBuffer.source')
+        this.writeCopyBuffer(destination, 'copyTextureToBuffer.destination')
+        writeExtent(writer, copySize)
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+      return
+    }
+    this.ops!.push({
       op: 'copyTextureToBuffer',
       source: this.copiedTexture(source, 'copyTextureToBuffer.source'),
       destination: json.imageCopyBuffer(destination, 'copyTextureToBuffer.destination'),
@@ -826,7 +1352,24 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
 
   copyTextureToTexture(source: GPUImageCopyTexture, destination: GPUImageCopyTexture, copySize: GPUExtent3D): void {
     this.ready('copyTextureToTexture')
-    this.ops.push({
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const start = writer.size
+      try {
+        writer.u8(COPY_TEXTURE_TO_TEXTURE)
+        this.writeCopyTexture(source, 'copyTextureToTexture.source')
+        if (this.device.isSurfaceTexture(destination.texture))
+          this.copiedIntoSurface = true
+        this.writeCopyTexture(destination, 'copyTextureToTexture.destination')
+        writeExtent(writer, copySize)
+      }
+      catch (error) {
+        writer.truncate(start)
+        throw error
+      }
+      return
+    }
+    this.ops!.push({
       op: 'copyTextureToTexture',
       source: this.copiedTexture(source, 'copyTextureToTexture.source'),
       destination: this.copiedTexture(destination, 'copyTextureToTexture.destination', true),
@@ -841,16 +1384,35 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
       throw new GpuError('GPUCommandEncoder.finish: a pass of the encoder is not ended')
     }
     this.finished = true
-    const touchesSurface = this.copiedIntoSurface || this.device.touchesSurface(this.ops)
+    const label = descriptor?.label ?? this.label
+    if (this.writer !== undefined) {
+      const writer = this.writer
+      const touchesSurface = this.copiedIntoSurface || this.touchesSurfaceFromPasses
+      try {
+        if (touchesSurface && this.device.hasSurfaceSizeMismatch()) {
+          // The surface resized mid-frame between renderer.resize() and
+          // getCurrentTexture(): skip encoding this mismatched pass into wgpu so
+          // no MSAA/resolveTarget validation error fires and the retained frame
+          // stays shown until PixiView retries at the new size.
+          return new GpuCommandBuffer(0, true, label, true)
+        }
+        const id = onHost(() => this.device.host.finishCommandEncoderBinary!(writer.bytes()))
+        return new GpuCommandBuffer(id, touchesSurface, label)
+      }
+      finally {
+        this.device.releaseCommandWriter(writer)
+      }
+    }
+    const touchesSurface = this.copiedIntoSurface || this.device.touchesSurface(this.ops!)
     if (touchesSurface && this.device.hasSurfaceSizeMismatch()) {
       // The surface resized mid-frame between renderer.resize() and
       // getCurrentTexture(): skip encoding this mismatched pass into wgpu so
       // no MSAA/resolveTarget validation error fires and the retained frame
       // stays shown until PixiView retries at the new size.
-      return new GpuCommandBuffer(0, true, descriptor?.label ?? this.label, true)
+      return new GpuCommandBuffer(0, true, label, true)
     }
     const id = onHost(() => this.device.host.finishCommandEncoder(JSON.stringify(this.ops)))
-    return new GpuCommandBuffer(id, touchesSurface, descriptor?.label ?? this.label)
+    return new GpuCommandBuffer(id, touchesSurface, label)
   }
 
   insertDebugMarker(): void {}
@@ -863,6 +1425,22 @@ export class GpuCommandEncoder implements globalThis.GPUCommandEncoder {
     if (this.openPass !== undefined) {
       throw new GpuError(`GPUCommandEncoder.${what}: a pass of the encoder is open; end it first`)
     }
+  }
+
+  private writeCopyBuffer(copy: GPUImageCopyBuffer, what: string): void {
+    const writer = this.writer!
+    writer.u32(json.idOf(copy.buffer, `${what}.buffer`))
+    writer.f64(wholeNumber(copy.offset ?? 0, `${what}.offset`))
+    writeOptionalU32(writer, copy.bytesPerRow, `${what}.bytesPerRow`)
+    writeOptionalU32(writer, copy.rowsPerImage, `${what}.rowsPerImage`)
+  }
+
+  private writeCopyTexture(copy: GPUImageCopyTexture, what: string): void {
+    const writer = this.writer!
+    writer.u32(json.idOf(copy.texture, `${what}.texture`))
+    writer.u32(wholeNumber(copy.mipLevel ?? 0, `${what}.mipLevel`))
+    writeOrigin(writer, copy.origin)
+    writer.u8(aspectCode(copy.aspect, what))
   }
 
   /** A copy of a texture as the bridge reads it; a copy into the surface's back buffer is a frame to present. */
@@ -1216,6 +1794,8 @@ export class GpuDevice implements globalThis.GPUDevice {
   private readonly scopes: Scope[] = []
   private destroyed = false
   private readonly contexts = new Set<GpuCanvasContext>()
+  /** Free-list of pooled binary command writers (at most two kept after finish). */
+  private readonly commandWriters: BinaryCommandWriter[] = []
   // The surface: its back buffers as last acquired (two alternating ids for
   // the current target), the views made from each, and whether it is
   // acquired and not presented.
@@ -1286,6 +1866,24 @@ export class GpuDevice implements globalThis.GPUDevice {
   /** Cancels a resource's scheduled reclamation after its explicit `.destroy()`. */
   untrackResource(resource: object): void {
     this.reclaimer.unregister(resource)
+  }
+
+  /** A reset binary command writer from the device's pool (or a new 4 KiB one). */
+  acquireCommandWriter(): BinaryCommandWriter {
+    const writer = this.commandWriters.pop()
+    if (writer !== undefined) {
+      writer.reset()
+      return writer
+    }
+    return new BinaryCommandWriter()
+  }
+
+  /** Returns a writer to the device's pool (keeping at most two) after the synchronous host call. */
+  releaseCommandWriter(writer: BinaryCommandWriter): void {
+    if (this.commandWriters.length >= 2)
+      return
+    writer.reset()
+    this.commandWriters.push(writer)
   }
 
   /**
@@ -1526,6 +2124,11 @@ export class GpuDevice implements globalThis.GPUDevice {
 
   isSurfaceTexture(texture: GPUTexture): boolean {
     return json.idOf(texture, 'texture') === this.surfaceTexture
+  }
+
+  /** Whether `viewId` is a tracked view of the surface's back buffer. */
+  isSurfaceView(viewId: number): boolean {
+    return this.surfaceViewIds.has(viewId)
   }
 
   /** Whether the canvas was acquired since the last present, and that it was not, from now. */

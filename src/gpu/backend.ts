@@ -14,7 +14,9 @@ import { NativeImageBitmap, WgpuDevice } from 'nsh-pixijs/native'
 /**
  * What a renderer's WebGPU device does on the host: every resource is made
  * by a JSON descriptor in WebGPU's own shape and named by an id, commands
- * cross as JSON arrays of ops, and nothing panics on bad input (it throws).
+ * cross as the binary command stream (or legacy JSON arrays of ops on hosts
+ * without the binary finish methods), and nothing panics on bad input (it
+ * throws).
  *
  * `Image` is the host's decoded image (`NativeImageBitmap`), `Canvas` its
  * canvas 2D (`NativeCanvas2D`), each copied to a texture without its pixels
@@ -68,8 +70,12 @@ export interface HostGpuDevice<Image = NativeImageBitmap, Canvas = NativeCanvas2
   destroyRenderPipeline: (id: number) => void
   destroyComputePipeline: (id: number) => void
   finishRenderBundle: (descJson: string, opsJson: string) => number
+  /** Binary command stream counterpart (`commands_binary.rs`); present on `WgpuDevice`. */
+  finishRenderBundleBinary?: (descJson: string, ops: Uint8Array) => number
   destroyRenderBundle: (id: number) => void
   finishCommandEncoder: (opsJson: string) => number
+  /** Binary command stream counterpart (`commands_binary.rs`); present on `WgpuDevice`. */
+  finishCommandEncoderBinary?: (ops: Uint8Array) => number
   submit: (commandIds: number[], presentAfter: boolean) => void
   pushErrorScope: (filter: string) => void
   popErrorScope: () => string | null
