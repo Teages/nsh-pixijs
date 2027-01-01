@@ -77,7 +77,6 @@ pub struct WgpuDevice {
     queue: Arc<wgpu::Queue>,
     slot: Arc<SurfaceSlot>,
     generation: u32,
-    next_id: u32,
     buffers: Table<BufferRes>,
     textures: Table<TextureRes>,
     views: Table<ViewRes>,
@@ -90,10 +89,10 @@ pub struct WgpuDevice {
     compute_pipelines: Table<PipelineRes>,
     bundles: Table<Arc<RenderBundle>>,
     commands: Table<CommandBuffer>,
-    /// The surface's back buffer as last acquired: the id its texture is
-    /// known by, which `destroyTexture` only forgets (the surface keeps its
-    /// buffers).
-    surface_texture: Option<u32>,
+    /// The surface's back buffers as last acquired: the ids their textures
+    /// are known by, one per swapchain buffer (at most two), which
+    /// `destroyTexture` only forgets (the surface keeps its buffers).
+    surface_textures: Vec<u32>,
     /// The error scopes pushed and not popped, the innermost last.
     scopes: Vec<wgpu::ErrorScopeGuard>,
 }
@@ -175,33 +174,121 @@ enum Pipeline {
     Compute(Arc<wgpu::ComputePipeline>),
 }
 
-/// Handles of one kind of resource, by id.
+/// Bits of a resource id naming its slot in a [`Table`]; the rest hold the
+/// slot's generation, so a destroyed id never names what reuses its slot.
+const SLOT_BITS: u32 = 20;
+const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
+const GENERATION_MAX: u32 = (1 << (32 - SLOT_BITS)) - 1;
+
+/// One slot of a [`Table`]: its current generation and item (`None` when
+/// free).
+struct Slot<T> {
+    generation: u32,
+    item: Option<T>,
+}
+
+/// Handles of one kind of resource, by id, in O(1): ids pack a dense slot
+/// index with the slot's generation.
 struct Table<T> {
     kind: &'static str,
-    items: HashMap<u32, T>,
+    slots: Vec<Slot<T>>,
+    free: Vec<u32>,
 }
 
 impl<T> Table<T> {
     fn new(kind: &'static str) -> Self {
         Self {
             kind,
-            items: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
         }
     }
 
-    fn insert(&mut self, id: u32, item: T) {
-        self.items.insert(id, item);
+    /// Inserts `item`, returning its id: a slot index packed with the slot's
+    /// generation, never 0 and never the id just freed.
+    fn alloc(&mut self, item: T) -> u32 {
+        if let Some(index) = self.free.pop() {
+            let slot = &mut self.slots[index as usize];
+            debug_assert!(slot.item.is_none());
+            slot.item = Some(item);
+            pack_id(index, slot.generation)
+        } else {
+            let index = self.slots.len() as u32;
+            assert!(
+                index <= SLOT_MASK,
+                "too many live {}s: the table holds at most {}",
+                self.kind,
+                SLOT_MASK + 1
+            );
+            let generation = 1;
+            self.slots.push(Slot {
+                generation,
+                item: Some(item),
+            });
+            pack_id(index, generation)
+        }
     }
 
     /// The item `id` names; `Err` once destroyed, or never made.
     fn get(&self, id: u32) -> Result<&T, String> {
-        self.items
-            .get(&id)
+        let index = (id & SLOT_MASK) as usize;
+        let generation = id >> SLOT_BITS;
+        self.slots
+            .get(index)
+            .filter(|slot| slot.generation == generation)
+            .and_then(|slot| slot.item.as_ref())
             .ok_or_else(|| format!("no {} {id}: destroyed, or never made", self.kind))
     }
 
     fn remove(&mut self, id: u32) -> Option<T> {
-        self.items.remove(&id)
+        let index = (id & SLOT_MASK) as usize;
+        let generation = id >> SLOT_BITS;
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation != generation {
+            return None;
+        }
+        let item = slot.item.take()?;
+        slot.generation = next_generation(slot.generation);
+        self.free.push(index as u32);
+        Some(item)
+    }
+
+    /// Keeps only the items `keep` accepts, freeing the others' slots so
+    /// their ids stop naming anything.
+    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        for index in 0..self.slots.len() {
+            let remove = match &self.slots[index].item {
+                Some(item) => !keep(item),
+                None => false,
+            };
+            if remove {
+                let slot = &mut self.slots[index];
+                slot.item = None;
+                slot.generation = next_generation(slot.generation);
+                self.free.push(index as u32);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.item.is_some()).count()
+    }
+}
+
+/// Packs a slot index and generation into an id.
+fn pack_id(index: u32, generation: u32) -> u32 {
+    debug_assert!(index <= SLOT_MASK);
+    debug_assert!(generation != 0 && generation <= GENERATION_MAX);
+    (generation << SLOT_BITS) | index
+}
+
+/// The next generation of a freed slot, kept non-zero.
+fn next_generation(generation: u32) -> u32 {
+    if generation >= GENERATION_MAX {
+        1
+    } else {
+        generation + 1
     }
 }
 
@@ -224,7 +311,6 @@ impl WgpuDevice {
             queue,
             slot,
             generation,
-            next_id: 1,
             buffers: Table::new("buffer"),
             textures: Table::new("texture"),
             views: Table::new("texture view"),
@@ -238,7 +324,7 @@ impl WgpuDevice {
             compute_pipelines: Table::new("compute pipeline"),
             bundles: Table::new("render bundle"),
             commands: Table::new("command buffer"),
-            surface_texture: None,
+            surface_textures: Vec::with_capacity(2),
             scopes: Vec::new(),
         })
     }
@@ -296,36 +382,58 @@ impl WgpuDevice {
     pub fn acquire_surface_texture(&mut self) -> Result<String, String> {
         self.check_current()?;
         let (texture, _view, width, height, format) = self.slot.acquire_backbuffer()?;
-        let known = self.surface_texture.filter(|id| {
-            self.textures
-                .get(*id)
-                .is_ok_and(|known| Arc::ptr_eq(&known.raw, &texture))
-        });
-        let id = match known {
+        // The surface alternates between two back buffers: keep both ids
+        // cached so a swap reuses the id its texture is known by, forgetting
+        // entries for another target (a resize) or already destroyed.
+        let mut matched = None;
+        let mut index = 0;
+        while index < self.surface_textures.len() {
+            let id = self.surface_textures[index];
+            let (valid, same_texture) = match self.textures.get(id) {
+                Ok(known) => (
+                    known.size.width == width
+                        && known.size.height == height
+                        && known.format == format,
+                    Arc::ptr_eq(&known.raw, &texture),
+                ),
+                Err(_) => (false, false),
+            };
+            if !valid {
+                self.surface_textures.remove(index);
+                self.forget_views_of(id);
+                self.textures.remove(id);
+                continue;
+            }
+            if same_texture {
+                matched = Some(id);
+            }
+            index += 1;
+        }
+        let id = match matched {
             Some(id) => id,
             None => {
-                if let Some(old) = self.surface_texture.take() {
-                    self.forget_views_of(old);
-                    self.textures.remove(old);
+                // A new buffer with no cached id: keep at most two surface
+                // textures, forgetting the ones this target no longer uses.
+                if self.surface_textures.len() >= 2 {
+                    while let Some(old) = self.surface_textures.pop() {
+                        self.forget_views_of(old);
+                        self.textures.remove(old);
+                    }
                 }
-                let id = self.fresh_id();
-                self.textures.insert(
-                    id,
-                    TextureRes {
-                        raw: texture,
-                        format,
-                        dimension: wgpu::TextureDimension::D2,
-                        size: Extent3d {
-                            width,
-                            height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        usage: SURFACE_BUFFER_USAGES,
+                let id = self.textures.alloc(TextureRes {
+                    raw: texture,
+                    format,
+                    dimension: wgpu::TextureDimension::D2,
+                    size: Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
                     },
-                );
-                self.surface_texture = Some(id);
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    usage: SURFACE_BUFFER_USAGES,
+                });
+                self.surface_textures.push(id);
                 id
             }
         };
@@ -545,16 +653,11 @@ impl WgpuDevice {
             usage,
             mapped_at_creation: false,
         }));
-        let id = self.fresh_id();
-        self.buffers.insert(
-            id,
-            BufferRes {
-                raw,
-                size: u64::from(size),
-                usage,
-            },
-        );
-        Ok(id)
+        Ok(self.buffers.alloc(BufferRes {
+            raw,
+            size: u64::from(size),
+            usage,
+        }))
     }
 
     /// `GPUQueue.writeBuffer`: `data` into buffer `bufferId` at `offset`.
@@ -636,20 +739,15 @@ impl WgpuDevice {
             usage,
             view_formats: &view_formats,
         }));
-        let id = self.fresh_id();
-        self.textures.insert(
-            id,
-            TextureRes {
-                raw,
-                format,
-                dimension,
-                size,
-                mip_level_count: desc.mip_level_count,
-                sample_count: desc.sample_count,
-                usage,
-            },
-        );
-        Ok(id)
+        Ok(self.textures.alloc(TextureRes {
+            raw,
+            format,
+            dimension,
+            size,
+            mip_level_count: desc.mip_level_count,
+            sample_count: desc.sample_count,
+            usage,
+        }))
     }
 
     /// `GPUTexture.createView(desc)`: a view of texture `textureId` from a
@@ -760,24 +858,23 @@ impl WgpuDevice {
             array_layer_count,
             ..Default::default()
         }));
-        let id = self.fresh_id();
-        self.views.insert(
-            id,
-            ViewRes {
-                raw: view,
-                texture_id,
-                format,
-            },
-        );
-        Ok(id)
+        Ok(self.views.alloc(ViewRes {
+            raw: view,
+            texture_id,
+            format,
+        }))
     }
 
     /// `GPUTexture.destroy()`.
     pub fn destroy_texture(&mut self, id: u32) {
         self.forget_views_of(id);
-        // The surface's back buffer is the surface's to keep: forgotten, not destroyed.
-        if self.surface_texture == Some(id) {
-            self.surface_texture = None;
+        // The surface's back buffers are the surface's to keep: forgotten, not destroyed.
+        if let Some(index) = self
+            .surface_textures
+            .iter()
+            .position(|&cached| cached == id)
+        {
+            self.surface_textures.remove(index);
             self.textures.remove(id);
         } else if let Some(texture) = self.textures.remove(id) {
             texture.raw.destroy();
@@ -787,9 +884,7 @@ impl WgpuDevice {
     /// Forgets every view made from texture `texture_id` (its views die with
     /// it, as WebGPU's do).
     fn forget_views_of(&mut self, texture_id: u32) {
-        self.views
-            .items
-            .retain(|_, view| view.texture_id != texture_id);
+        self.views.retain(|view| view.texture_id != texture_id);
     }
 
     /// `GPUTextureView.destroy()`.
@@ -1088,9 +1183,7 @@ impl WgpuDevice {
                 border_color: None,
             }),
         );
-        let id = self.fresh_id();
-        self.samplers.insert(id, sampler);
-        Ok(id)
+        Ok(self.samplers.alloc(sampler))
     }
 
     /// `GPUSampler.destroy()`.
@@ -1114,9 +1207,7 @@ impl WgpuDevice {
             label: label.as_deref(),
             source: ShaderSource::Wgsl(Cow::Owned(code)),
         }));
-        let id = self.fresh_id();
-        self.shaders.insert(id, module);
-        Ok(id)
+        Ok(self.shaders.alloc(module))
     }
 
     /// `GPUShaderModule.destroy()`.
@@ -1201,9 +1292,7 @@ impl WgpuDevice {
                 entries: &entries,
             },
         ));
-        let id = self.fresh_id();
-        self.layouts.insert(id, layout);
-        Ok(id)
+        Ok(self.layouts.alloc(layout))
     }
 
     /// A pipeline layout from a `GPUPipelineLayoutDescriptor` (JSON), its
@@ -1229,15 +1318,10 @@ impl WgpuDevice {
                 });
             (Arc::new(layout), layouts.len())
         };
-        let id = self.fresh_id();
-        self.pipeline_layouts.insert(
-            id,
-            PipelineLayoutRes {
-                raw: layout,
-                groups,
-            },
-        );
-        Ok(id)
+        Ok(self.pipeline_layouts.alloc(PipelineLayoutRes {
+            raw: layout,
+            groups,
+        }))
     }
 
     /// A bind group from a `GPUBindGroupDescriptor` (JSON): `layout` is a
@@ -1282,9 +1366,7 @@ impl WgpuDevice {
             layout: &layout,
             entries: &entries,
         }));
-        let id = self.fresh_id();
-        self.bind_groups.insert(id, group);
-        Ok(id)
+        Ok(self.bind_groups.alloc(group))
     }
 
     /// Whether `offset` into `buffer` is aligned as the device asks of it
@@ -1502,15 +1584,10 @@ impl WgpuDevice {
                 cache: None,
             },
         ));
-        let id = self.fresh_id();
-        self.pipelines.insert(
-            id,
-            PipelineRes {
-                raw: Pipeline::Render(pipeline),
-                layout_groups,
-            },
-        );
-        Ok(id)
+        Ok(self.pipelines.alloc(PipelineRes {
+            raw: Pipeline::Render(pipeline),
+            layout_groups,
+        }))
     }
 
     /// `GPURenderPipeline.getBindGroupLayout(index)`: the layout a
@@ -1546,15 +1623,10 @@ impl WgpuDevice {
                 cache: None,
             },
         ));
-        let id = self.fresh_id();
-        self.compute_pipelines.insert(
-            id,
-            PipelineRes {
-                raw: Pipeline::Compute(pipeline),
-                layout_groups,
-            },
-        );
-        Ok(id)
+        Ok(self.compute_pipelines.alloc(PipelineRes {
+            raw: Pipeline::Compute(pipeline),
+            layout_groups,
+        }))
     }
 
     /// `GPUComputePipeline.getBindGroupLayout(index)`; its id.
@@ -1595,9 +1667,7 @@ impl WgpuDevice {
         let desc: convert::RenderBundleEncoderDesc =
             convert::parse("finishRenderBundle", &desc_json)?;
         let bundle = commands::bundle(self, &desc, &ops_json)?;
-        let id = self.fresh_id();
-        self.bundles.insert(id, Arc::new(bundle));
-        Ok(id)
+        Ok(self.bundles.alloc(Arc::new(bundle)))
     }
 
     /// `GPURenderBundle.destroy()`.
@@ -1613,9 +1683,7 @@ impl WgpuDevice {
     /// `submit`.
     pub fn finish_command_encoder(&mut self, ops_json: String) -> Result<u32, String> {
         let buffer = commands::encode(self, &ops_json)?;
-        let id = self.fresh_id();
-        self.commands.insert(id, buffer);
-        Ok(id)
+        Ok(self.commands.alloc(buffer))
     }
 
     /// `GPUQueue.submit(commandIds)`: the command buffers `finishCommandEncoder`
@@ -1675,13 +1743,6 @@ impl WgpuDevice {
         }
     }
 
-    /// An id nothing is known by yet.
-    fn fresh_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
     /// Whether the surface still has the device this was made for.
     fn check_current(&self) -> Result<(), String> {
         if self.is_current() {
@@ -1731,9 +1792,7 @@ impl WgpuDevice {
             })?,
         };
         let layout = Arc::new(layout);
-        let id = self.fresh_id();
-        self.layouts.insert(id, layout);
-        Ok(id)
+        Ok(self.layouts.alloc(layout))
     }
 }
 

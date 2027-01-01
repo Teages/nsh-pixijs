@@ -384,8 +384,9 @@ export function PixiView<TApp extends PixiApplicationLike = PixiApplicationLike>
           const sw = surface!.width
           const sh = surface!.height
           if (sw > 0 && sh > 0) {
-            const sc = surface!.scale > 0
-              ? surface!.scale
+            const surfaceScale = surface!.scale
+            const sc = surfaceScale > 0
+              ? surfaceScale
               : (size.scale > 0
                   ? size.scale
                   : 1)
