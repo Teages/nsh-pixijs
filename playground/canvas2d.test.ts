@@ -1081,3 +1081,413 @@ test('font-variant small-caps is parsed, measured and drawn as smaller capitals'
   expect(capsInk).toBeGreaterThan(0)
   expect(capsInk).not.toBe(normalInk)
 })
+
+test('measureText reads the seven metrics from measureTextValues, matches the JSON form, and tracks baseline, align and letter spacing', () => {
+  if (!native)
+    return
+  const { context } = canvasOf(200, 80)
+  context.font = '24px Arial'
+  const text = 'Hello, world!'
+  const keys = [
+    'width',
+    'actualBoundingBoxAscent',
+    'actualBoundingBoxDescent',
+    'actualBoundingBoxLeft',
+    'actualBoundingBoxRight',
+    'fontBoundingBoxAscent',
+    'fontBoundingBoxDescent',
+  ] as const
+  const measure = (input: string): NshTextMetrics => {
+    const values = context.native.measureTextValues(input)
+    expect(values).toHaveLength(keys.length)
+    const metrics = context.measureText(input)
+    const legacy = JSON.parse(context.native.measureText(input)) as Record<(typeof keys)[number], number>
+    keys.forEach((key, index) => {
+      expect(metrics[key]).toBe(values[index])
+      expect(metrics[key]).toBeCloseTo(legacy[key], 3)
+    })
+    return metrics
+  }
+
+  const base = measure(text)
+  expect(base.width).toBeGreaterThan(40)
+  // A repeated call is a cache hit with the same seven numbers.
+  expect(measure(text)).toEqual(base)
+  expect(context.native.measureTextValues(text)).toEqual(context.native.measureTextValues(text))
+  expect(measure('').width).toBe(0)
+
+  // `textBaseline` shifts the ascent/descent and font box by the font's ascent.
+  context.textBaseline = 'top'
+  const top = measure(text)
+  expect(top.width).toBeCloseTo(base.width, 5)
+  expect(top.actualBoundingBoxAscent).toBeLessThan(base.actualBoundingBoxAscent)
+  expect(top.actualBoundingBoxDescent).toBeGreaterThan(base.actualBoundingBoxDescent)
+  expect(top.fontBoundingBoxAscent).toBeLessThan(base.fontBoundingBoxAscent)
+  expect(top.actualBoundingBoxAscent).toBeCloseTo(base.actualBoundingBoxAscent - base.fontBoundingBoxAscent, 2)
+  context.textBaseline = 'alphabetic'
+  expect(measure(text)).toEqual(base)
+
+  // `textAlign` moves the left and right ink edges by half or a whole advance.
+  context.textAlign = 'center'
+  const centered = measure(text)
+  expect(centered.width).toBeCloseTo(base.width, 5)
+  expect(centered.actualBoundingBoxLeft).toBeCloseTo(base.actualBoundingBoxLeft + base.width / 2, 2)
+  expect(centered.actualBoundingBoxRight).toBeCloseTo(base.actualBoundingBoxRight - base.width / 2, 2)
+  context.textAlign = 'right'
+  const right = measure(text)
+  expect(right.actualBoundingBoxLeft).toBeCloseTo(base.actualBoundingBoxLeft + base.width, 2)
+  expect(right.actualBoundingBoxRight).toBeCloseTo(base.actualBoundingBoxRight - base.width, 2)
+  context.textAlign = 'start'
+
+  // `letterSpacing` adds one advance per glyph (the last included) and shifts the ink right.
+  context.letterSpacing = '2px'
+  const spaced = measure(text)
+  expect(spaced.width).toBeCloseTo(base.width + 2 * text.length, 2)
+  expect(spaced.actualBoundingBoxLeft).toBeCloseTo(base.actualBoundingBoxLeft, 2)
+  expect(spaced.actualBoundingBoxRight).toBeCloseTo(base.actualBoundingBoxRight + 2 * (text.length - 1), 2)
+})
+
+test('rgbaRect returns straight RGBA of a sub-rectangle and getImageData clips, normalizes and pads outside requests', () => {
+  if (!native)
+    return
+  const { context } = canvasOf(8, 4)
+  const red = [255, 0, 0, 255]
+  const halfRed = [255, 0, 0, 128]
+  const blue = [0, 0, 255, 255]
+  const green = [0, 255, 0, 255]
+  const clear = [0, 0, 0, 0]
+  context.fillStyle = '#ff0000'
+  context.fillRect(0, 0, 2, 2)
+  context.fillStyle = 'rgba(255,0,0,0.5)'
+  context.fillRect(2, 0, 2, 2)
+  context.fillStyle = '#0000ff'
+  context.fillRect(4, 0, 2, 2)
+  context.fillStyle = '#00ff00'
+  context.fillRect(0, 2, 8, 2)
+
+  // Every inside sub-rectangle: the fast path reads the same straight RGBA as the canvas.
+  const rects: [number, number, number, number][] = [
+    [0, 0, 2, 2],
+    [2, 0, 2, 2],
+    [4, 0, 2, 2],
+    [0, 0, 8, 4],
+    [1, 1, 6, 2],
+    [2, 0, 2, 1],
+  ]
+  for (const [x, y, w, h] of rects)
+    expect(Array.from(context.getImageData(x, y, w, h).data)).toEqual(Array.from(context.native.rgbaRect(x, y, w, h)))
+  // Straight alpha, not premultiplied: 50% red keeps RGB 255.
+  expect(Array.from(context.native.rgbaRect(2, 0, 1, 1))).toEqual(halfRed)
+  expect(pixelsOf(context.getImageData(2, 0, 1, 1), 0, 0, 1, 1)).toEqual([halfRed])
+  // Empty and fully out-of-bounds rectangles are empty.
+  expect(Array.from(context.native.rgbaRect(0, 0, 0, 4))).toEqual([])
+  expect(Array.from(context.native.rgbaRect(0, 0, 4, 0))).toEqual([])
+  expect(Array.from(context.native.rgbaRect(8, 0, 4, 4))).toEqual([])
+  expect(Array.from(context.native.rgbaRect(0, 4, 4, 4))).toEqual([])
+  expect(Array.from(context.native.rgbaRect(100, 100, 4, 4))).toEqual([])
+
+  // A full-inside request equals the whole canvas and the Rust readback.
+  const full = context.getImageData(0, 0, 8, 4)
+  expect([full.width, full.height, full.data.length]).toEqual([8, 4, 8 * 4 * 4])
+  expect(Array.from(full.data)).toEqual(Array.from(context.native.rgba()))
+  expect(pixelsOf(full, 2, 0, 1, 1)).toEqual([halfRed])
+  expect(pixelsOf(full, 4, 0, 1, 1)).toEqual([blue])
+  expect(pixelsOf(full, 0, 3, 1, 1)).toEqual([green])
+  expect(pixelsOf(full, 6, 0, 1, 1)).toEqual([clear])
+
+  // Partial overlap with a negative origin: transparent padding top and left.
+  expect(pixelsOf(context.getImageData(-1, -1, 3, 3))).toEqual([
+    clear,
+    clear,
+    clear,
+    clear,
+    red,
+    red,
+    clear,
+    red,
+    red,
+  ])
+  // A clipped strip: a transparent top row, then the two in-canvas rows copied into the offset.
+  expect(pixelsOf(context.getImageData(1, -1, 4, 3))).toEqual([
+    clear,
+    clear,
+    clear,
+    clear,
+    red,
+    halfRed,
+    halfRed,
+    blue,
+    red,
+    halfRed,
+    halfRed,
+    blue,
+  ])
+
+  // Negative width and height normalize to the same rectangle as positive ones.
+  const normalized = context.getImageData(3, 3, -2, -2)
+  expect([normalized.width, normalized.height]).toEqual([2, 2])
+  expect(Array.from(normalized.data)).toEqual(Array.from(context.getImageData(1, 1, 2, 2).data))
+  expect(pixelsOf(normalized)).toEqual([
+    red,
+    halfRed,
+    green,
+    green,
+  ])
+
+  // Fully outside requests stay transparent black.
+  for (const [x, y, w, h] of [
+    [20, 20, 4, 4],
+    [-10, -10, 4, 4],
+    [8, 0, 2, 2],
+    [0, 4, 2, 2],
+  ] as const) {
+    const outside = context.getImageData(x, y, w, h)
+    expect([outside.width, outside.height]).toEqual([w, h])
+    expect(outside.data.every(byte => byte === 0)).toBe(true)
+  }
+
+  // A partial bottom-right overlap: the visible 2 × 2 lands at the top-left, the rest is transparent.
+  const clipped = context.getImageData(6, 2, 4, 4)
+  expect(pixelsOf(clipped)).toEqual([
+    green,
+    green,
+    clear,
+    clear,
+    green,
+    green,
+    clear,
+    clear,
+    clear,
+    clear,
+    clear,
+    clear,
+    clear,
+    clear,
+    clear,
+    clear,
+  ])
+  const nativeCorner = Array.from(context.native.rgbaRect(6, 2, 2, 2))
+  expect(Array.from(clipped.data.subarray(0, 2 * 4))).toEqual(nativeCorner.slice(0, 8))
+  expect(Array.from(clipped.data.subarray(4 * 4, 4 * 4 + 2 * 4))).toEqual(nativeCorner.slice(8, 16))
+})
+
+test('font caching skips redundant native calls and save, restore and reset invalidate it', () => {
+  if (!native)
+    return
+  const calls = {
+    setFont: 0,
+    fontReads: 0,
+    save: 0,
+    restore: 0,
+    resize: 0,
+  }
+  const resized: [number, number][] = []
+  const stack: string[] = []
+  let current = '10px sans-serif'
+  const tracker = {
+    calls,
+    resized,
+    setFont(value: string) {
+      calls.setFont++
+      const match = /^(\d+)px Arial$/.exec(value)
+      if (match !== null)
+        current = `400 ${match[1]}px "Arial"`
+    },
+    get font() {
+      calls.fontReads++
+      return current
+    },
+    save() {
+      calls.save++
+      stack.push(current)
+    },
+    restore() {
+      calls.restore++
+      const restored = stack.pop()
+      if (restored !== undefined)
+        current = restored
+    },
+    resize(width: number, height: number) {
+      calls.resize++
+      resized.push([width, height])
+    },
+  }
+  const context = new NshCanvasRenderingContext2D({} as unknown as VirtualCanvas, tracker as unknown as NativeCanvas2D)
+  expect(context.font).toBe('10px sans-serif')
+  expect(calls).toEqual({
+    setFont: 0,
+    fontReads: 0,
+    save: 0,
+    restore: 0,
+    resize: 0,
+  })
+
+  // First assignment sets and reads the canonical font back; the same raw or canonical font is a no-op.
+  context.font = '16px Arial'
+  expect(context.font).toBe('400 16px "Arial"')
+  expect([calls.setFont, calls.fontReads]).toEqual([1, 1])
+  context.font = '16px Arial'
+  const canonical = context.font
+  context.font = canonical
+  expect([calls.setFont, calls.fontReads]).toEqual([1, 1])
+  expect(context.font).toBe('400 16px "Arial"')
+
+  // An invalid font reaches native once (which keeps the previous font); the repeated raw value is cached.
+  context.font = 'nonsense'
+  expect([calls.setFont, calls.fontReads]).toEqual([2, 2])
+  expect(context.font).toBe('400 16px "Arial"')
+  context.font = 'nonsense'
+  expect([calls.setFont, calls.fontReads]).toEqual([2, 2])
+
+  // Save, change, restore: the cache is cleared, so the changed raw string reaches native again and updates the state.
+  context.save()
+  expect(calls.save).toBe(1)
+  context.font = '20px Arial'
+  expect(context.font).toBe('400 20px "Arial"')
+  expect([calls.setFont, calls.fontReads]).toEqual([3, 3])
+  context.restore()
+  expect(calls.restore).toBe(1)
+  expect(context.font).toBe('400 16px "Arial"')
+  context.font = '20px Arial'
+  expect([calls.setFont, calls.fontReads]).toEqual([4, 4])
+  expect(context.font).toBe('400 20px "Arial"')
+
+  // Reset resizes and clears the cache: a raw string from before the reset must reach native again.
+  context.reset(20, 20)
+  expect(calls.resize).toBe(1)
+  expect(resized).toEqual([
+    [20, 20],
+  ])
+  expect(context.font).toBe('10px sans-serif')
+  context.font = '20px Arial'
+  expect([calls.setFont, calls.fontReads]).toEqual([5, 5])
+  expect(context.font).toBe('400 20px "Arial"')
+
+  // On a real context, save/restore and the canvas resize keep the measured font consistent.
+  const real = canvasOf(200, 64)
+  real.context.font = '16px Arial'
+  const base = real.context.measureText('Hello').width
+  expect(base).toBeGreaterThan(0)
+  real.context.save()
+  real.context.font = '32px Arial'
+  expect(real.context.measureText('Hello').width).toBeGreaterThan(base * 1.5)
+  expect(real.context.font).toBe('400 32px "Arial"')
+  real.context.restore()
+  expect(real.context.font).toBe('400 16px "Arial"')
+  expect(real.context.measureText('Hello').width).toBeCloseTo(base, 5)
+  real.context.font = '16px Arial'
+  expect(real.context.measureText('Hello').width).toBeCloseTo(base, 5)
+  real.canvas.width = 100
+  expect(real.context.font).toBe('10px sans-serif')
+  real.context.font = '16px Arial'
+  expect(real.context.measureText('Hello').width).toBeCloseTo(base, 5)
+})
+
+test('clearRect clears full, integer, fractional, rotated, negative and clipped rectangles', () => {
+  if (!native)
+    return
+  const opaqueRed = [255, 0, 0, 255]
+  const clear = [0, 0, 0, 0]
+
+  // Full-canvas clear, including an oversized rectangle that clips to the canvas.
+  {
+    const { context } = canvasOf(8, 8)
+    context.fillStyle = '#ff0000'
+    context.fillRect(0, 0, 8, 8)
+    expect(count(context.getImageData(0, 0, 8, 8), p => p[3] === 255)).toBe(64)
+    context.clearRect(0, 0, 8, 8)
+    expect(context.getImageData(0, 0, 8, 8).data.every(byte => byte === 0)).toBe(true)
+    context.fillRect(0, 0, 8, 8)
+    context.clearRect(-5, -5, 100, 100)
+    expect(context.getImageData(0, 0, 8, 8).data.every(byte => byte === 0)).toBe(true)
+  }
+
+  // An integer sub-rectangle under translate/scale clears exact device pixels and keeps its neighbors.
+  {
+    const { context } = canvasOf(10, 10)
+    context.fillStyle = '#ff0000'
+    context.fillRect(0, 0, 10, 10)
+    context.save()
+    context.translate(1, 1)
+    context.scale(2, 2)
+    context.clearRect(1, 1, 2, 2)
+    context.restore()
+    const image = context.getImageData(0, 0, 10, 10)
+    expect(pixelsOf(image, 3, 3, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 6, 6, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 2, 3, 1, 1)).toEqual([opaqueRed])
+    expect(pixelsOf(image, 3, 2, 1, 1)).toEqual([opaqueRed])
+    expect(pixelsOf(image, 7, 3, 1, 1)).toEqual([opaqueRed])
+    expect(pixelsOf(image, 3, 7, 1, 1)).toEqual([opaqueRed])
+    expect(pixelsOf(image, 7, 7, 1, 1)).toEqual([opaqueRed])
+    expect(count(image, p => p[3] === 0)).toBe(16)
+    expect(count(image, p => p[3] === 255)).toBe(84)
+  }
+
+  // A fractional edge keeps partial coverage: affected pixels land strictly between transparent and opaque.
+  {
+    const { context } = canvasOf(4, 4)
+    context.fillStyle = '#ff0000'
+    context.fillRect(0, 0, 4, 4)
+    context.clearRect(1.5, 0, 1, 4)
+    const image = context.getImageData(0, 0, 4, 4)
+    const leftEdge = pixelsOf(image, 1, 1, 1, 1)[0]!
+    const rightEdge = pixelsOf(image, 2, 1, 1, 1)[0]!
+    expect(leftEdge[3]).toBeGreaterThan(1)
+    expect(leftEdge[3]).toBeLessThan(254)
+    expect(rightEdge[3]).toBeGreaterThan(1)
+    expect(rightEdge[3]).toBeLessThan(254)
+    expect(pixelsOf(image, 0, 1, 1, 1)).toEqual([opaqueRed])
+    expect(pixelsOf(image, 3, 1, 1, 1)).toEqual([opaqueRed])
+    expect(count(image, p => p[3]! > 1 && p[3]! < 254)).toBeGreaterThan(0)
+  }
+
+  // A rotated clear reaches the rotated rectangle through the mask fallback.
+  {
+    const { context } = canvasOf(8, 8)
+    context.fillStyle = '#ff0000'
+    context.fillRect(0, 0, 8, 8)
+    context.save()
+    context.translate(4, 4)
+    context.rotate(Math.PI / 4)
+    context.clearRect(-2, -2, 4, 4)
+    context.restore()
+    const image = context.getImageData(0, 0, 8, 8)
+    expect(pixelsOf(image, 4, 4, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 0, 0, 1, 1)).toEqual([opaqueRed])
+    expect(count(image, p => p[3] === 0)).toBeGreaterThan(0)
+    expect(count(image, p => p[3] === 255)).toBeGreaterThan(0)
+  }
+
+  // Negative width or height clears nothing.
+  {
+    const { context } = canvasOf(6, 6)
+    context.fillStyle = '#ff0000'
+    context.fillRect(0, 0, 6, 6)
+    context.clearRect(2, 2, -2, -2)
+    context.clearRect(2, 2, 2, -2)
+    context.clearRect(2, 2, -2, 2)
+    const image = context.getImageData(0, 0, 6, 6)
+    expect(count(image, p => p[3] === 255)).toBe(36)
+  }
+
+  // Out-of-bounds clears clip to the intersection with the canvas.
+  {
+    const { context } = canvasOf(6, 6)
+    context.fillStyle = '#ff0000'
+    context.fillRect(0, 0, 6, 6)
+    context.clearRect(-2, -2, 4, 4)
+    let image = context.getImageData(0, 0, 6, 6)
+    expect(count(image, p => p[3] === 0)).toBe(4)
+    expect(pixelsOf(image, 0, 0, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 1, 1, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 2, 2, 1, 1)).toEqual([opaqueRed])
+    expect(pixelsOf(image, 0, 2, 1, 1)).toEqual([opaqueRed])
+    context.clearRect(4, 4, 10, 10)
+    image = context.getImageData(0, 0, 6, 6)
+    expect(count(image, p => p[3] === 0)).toBe(8)
+    expect(pixelsOf(image, 4, 4, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 5, 5, 1, 1)).toEqual([clear])
+    expect(pixelsOf(image, 3, 5, 1, 1)).toEqual([opaqueRed])
+  }
+})

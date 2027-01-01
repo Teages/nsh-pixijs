@@ -267,6 +267,8 @@ export class NshCanvasRenderingContext2D {
   private state: State = defaultState()
   /** What `save` stacked, beside the canvas's own stack. */
   private readonly stack: State[] = []
+  /** The raw `font` last sent to the canvas, to skip redundant FFI calls; invalidated when the stack replaces the state. */
+  private fontRaw: string | undefined
 
   constructor(canvas: VirtualCanvas, native: NativeCanvas2D) {
     this.canvas = canvas
@@ -283,6 +285,7 @@ export class NshCanvasRenderingContext2D {
     this.native.resize(width, height)
     this.state = defaultState()
     this.stack.length = 0
+    this.fontRaw = undefined
   }
 
   /** `source-over` (the default) or `copy` (the whole destination replaced by each drawing); another value is ignored. */
@@ -306,7 +309,11 @@ export class NshCanvasRenderingContext2D {
   }
 
   set font(font: string) {
-    this.native.setFont(String(font))
+    const value = String(font)
+    if (value === this.fontRaw || value === this.state.font)
+      return
+    this.native.setFont(value)
+    this.fontRaw = value
     // The canvas's own answer tells which font is in force.
     this.state.font = this.native.font
   }
@@ -548,6 +555,7 @@ export class NshCanvasRenderingContext2D {
       return
     this.native.restore()
     this.state = saved
+    this.fontRaw = undefined
   }
 
   /** The transform as the identity again (the rest of the state kept). */
@@ -660,7 +668,16 @@ export class NshCanvasRenderingContext2D {
 
   /** Measures `text` as `fillText` would draw it, in user space: the advance and the ink and font boxes. */
   measureText(text: string): NshTextMetrics {
-    return JSON.parse(this.native.measureText(String(text))) as NshTextMetrics
+    const values = this.native.measureTextValues(String(text))
+    return {
+      width: values[0]!,
+      actualBoundingBoxAscent: values[1]!,
+      actualBoundingBoxDescent: values[2]!,
+      actualBoundingBoxLeft: values[3]!,
+      actualBoundingBoxRight: values[4]!,
+      fontBoundingBoxAscent: values[5]!,
+      fontBoundingBoxDescent: values[6]!,
+    }
   }
 
   /** A linear gradient from `(x0, y0)` to `(x1, y1)`, in user space, with no stop yet. */
@@ -714,10 +731,19 @@ export class NshCanvasRenderingContext2D {
     const x1 = Math.min(left + width, canvasWidth)
     const y1 = Math.min(top + height, canvasHeight)
     if (x0 < x1 && y0 < y1) {
-      const rgba = this.native.rgba()
-      for (let y = y0; y < y1; y++) {
-        const from = (y * canvasWidth + x0) * 4
-        data.set(rgba.subarray(from, from + (x1 - x0) * 4), ((y - top) * width + (x0 - left)) * 4)
+      const copyWidth = x1 - x0
+      const copyHeight = y1 - y0
+      const rgba = this.native.rgbaRect(x0, y0, copyWidth, copyHeight)
+      const dstX0 = x0 - left
+      const dstY0 = y0 - top
+      if (copyWidth === width && copyHeight === height && dstX0 === 0 && dstY0 === 0) {
+        data.set(rgba)
+      }
+      else {
+        for (let y = 0; y < copyHeight; y++) {
+          const from = y * copyWidth * 4
+          data.set(rgba.subarray(from, from + copyWidth * 4), ((dstY0 + y) * width + dstX0) * 4)
+        }
       }
     }
     return {
