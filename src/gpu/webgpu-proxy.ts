@@ -214,9 +214,10 @@ export class GpuTexture implements globalThis.GPUTexture {
     if (this.destroyed) {
       throw new GpuError('GPUTexture.createView: the texture is destroyed')
     }
-    const id = onHost(() => this.device.host.createTextureView(json.idOf(this, 'texture'), json.textureViewDescriptor(descriptor)))
+    const textureId = json.idOf(this, 'texture')
+    const id = onHost(() => this.device.host.createTextureView(textureId, json.textureViewDescriptor(descriptor)))
     if (this.isSurface)
-      this.device.noteSurfaceView(id)
+      this.device.noteSurfaceView(id, textureId)
     return new GpuTextureView(id, this, descriptor)
   }
 
@@ -224,7 +225,10 @@ export class GpuTexture implements globalThis.GPUTexture {
     if (this.destroyed)
       return
     this.destroyed = true
-    onHost(() => this.device.host.destroyTexture(json.idOf(this, 'texture')))
+    const id = json.idOf(this, 'texture')
+    if (this.isSurface)
+      this.device.surfaceTextureDestroyed(id)
+    onHost(() => this.device.host.destroyTexture(id))
   }
 }
 
@@ -851,17 +855,19 @@ export class GpuQueue implements globalThis.GPUQueue {
       ids.push(id)
       present ||= buffer.touchesSurface
     }
+    const shouldPresent = present && !skippedSurface && this.device.takeSurfaceDirty()
     if (ids.length > 0)
-      onHost(() => this.device.host.submit(ids, false))
+      onHost(() => this.device.host.submit(ids, shouldPresent))
     if (skippedSurface) {
       this.device.takeSurfaceDirty()
       this.device.presented()
       return
     }
-    present &&= this.device.takeSurfaceDirty()
-    if (present) {
-      if (!onHost(() => this.backend.present(this.device.host))) {
-        throw new GpuError('queue.submit: nothing to present: the canvas acquired no texture')
+    if (shouldPresent) {
+      if (ids.length === 0) {
+        if (!onHost(() => this.backend.present(this.device.host))) {
+          throw new GpuError('queue.submit: nothing to present: the canvas acquired no texture')
+        }
       }
       this.device.presented()
     }
@@ -1071,7 +1077,7 @@ export class GpuCanvasContext implements globalThis.GPUCanvasContext {
       usage: 0x1F,
       label: 'nsh-pixijs surface',
     }, true)
-    this.deviceRef.surfaceAcquired(acquired.textureId, sizeMismatch)
+    this.deviceRef.surfaceAcquired(acquired.textureId, acquired.width, acquired.height, acquired.format, sizeMismatch)
     this.texture = texture
     return texture
   }
@@ -1157,9 +1163,14 @@ export class GpuDevice implements globalThis.GPUDevice {
   private readonly scopes: Scope[] = []
   private destroyed = false
   private readonly contexts = new Set<GpuCanvasContext>()
-  // The surface: its back buffer as last acquired, the views made of it, and whether it is acquired and not presented.
+  // The surface: its back buffers as last acquired (two alternating ids for
+  // the current target), the views made from each, and whether it is
+  // acquired and not presented.
   private surfaceTexture: number | undefined
-  private readonly surfaceViews = new Set<number>()
+  private surfaceTarget: { width: number, height: number, format: GPUTextureFormat } | undefined
+  private readonly surfaceTextures: number[] = []
+  private readonly surfaceViews = new Map<number, Set<number>>()
+  private readonly surfaceViewIds = new Set<number>()
   private surfaceDirty = false
   private surfaceSizeMismatch = false
 
@@ -1342,17 +1353,59 @@ export class GpuDevice implements globalThis.GPUDevice {
 
   // --- The surface ------------------------------------------------------------------------------
 
-  /** The canvas acquired back buffer `textureId`: the one to present with the next frame drawn into it. */
-  surfaceAcquired(textureId: number, sizeMismatch = false): void {
-    if (textureId !== this.surfaceTexture) {
-      const retired = [...this.surfaceViews]
-      this.surfaceViews.clear()
-      for (const id of retired)
-        onHost(() => this.host.destroyTextureView(id))
-      this.surfaceTexture = textureId
+  /** The canvas acquired back buffer `textureId` (`width` × `height`, `format`): the one to present with the next frame drawn into it. */
+  surfaceAcquired(textureId: number, width: number, height: number, format: GPUTextureFormat, sizeMismatch = false): void {
+    const targetChanged = this.surfaceTarget === undefined
+      || this.surfaceTarget.width !== width
+      || this.surfaceTarget.height !== height
+      || this.surfaceTarget.format !== format
+    if (targetChanged) {
+      this.retireAllSurfaceViews()
+      this.surfaceTextures.length = 0
+      this.surfaceTextures.push(textureId)
+      this.surfaceTarget = { width, height, format }
     }
+    else if (!this.surfaceTextures.includes(textureId)) {
+      if (this.surfaceTextures.length >= 2)
+        this.retireSurfaceViews(this.surfaceTextures.shift()!)
+      this.surfaceTextures.push(textureId)
+    }
+    // PixiJS creates a fresh view of the current back buffer every frame:
+    // retire any views left over from a previous acquisition of this buffer.
+    this.retireSurfaceViews(textureId)
+    this.surfaceTexture = textureId
     this.surfaceDirty = true
     this.surfaceSizeMismatch = sizeMismatch
+  }
+
+  /** A surface texture was destroyed: forget its views and active buffer slot. */
+  surfaceTextureDestroyed(textureId: number): void {
+    this.retireSurfaceViews(textureId)
+    const index = this.surfaceTextures.indexOf(textureId)
+    if (index !== -1)
+      this.surfaceTextures.splice(index, 1)
+    if (this.surfaceTexture === textureId)
+      this.surfaceTexture = undefined
+  }
+
+  /** Destroys every tracked view of `textureId` and forgets them. */
+  private retireSurfaceViews(textureId: number): void {
+    const views = this.surfaceViews.get(textureId)
+    if (views === undefined)
+      return
+    this.surfaceViews.delete(textureId)
+    for (const viewId of views) {
+      this.surfaceViewIds.delete(viewId)
+      onHost(() => this.host.destroyTextureView(viewId))
+    }
+  }
+
+  /** Destroys every tracked surface view (a resize to another target). */
+  private retireAllSurfaceViews(): void {
+    for (const textureId of [
+      ...this.surfaceViews.keys(),
+    ])
+      this.retireSurfaceViews(textureId)
   }
 
   /** Whether the surface back buffer acquired for the current frame disagreed with the canvas's pixel dimensions. */
@@ -1372,8 +1425,14 @@ export class GpuDevice implements globalThis.GPUDevice {
   }
 
   /** A view of the surface's back buffer, which a pass may draw into. */
-  noteSurfaceView(viewId: number): void {
-    this.surfaceViews.add(viewId)
+  noteSurfaceView(viewId: number, textureId: number): void {
+    let views = this.surfaceViews.get(textureId)
+    if (views === undefined) {
+      views = new Set()
+      this.surfaceViews.set(textureId, views)
+    }
+    views.add(viewId)
+    this.surfaceViewIds.add(viewId)
   }
 
   isSurfaceTexture(texture: GPUTexture): boolean {
@@ -1389,6 +1448,8 @@ export class GpuDevice implements globalThis.GPUDevice {
 
   /** The frame is shown: every canvas context gives the other buffer next. */
   presented(): void {
+    if (this.surfaceTexture !== undefined)
+      this.retireSurfaceViews(this.surfaceTexture)
     for (const context of this.contexts)
       context.presented()
   }
@@ -1399,7 +1460,7 @@ export class GpuDevice implements globalThis.GPUDevice {
       switch (op.op) {
         case 'beginRenderPass': {
           const attachments = op.colorAttachments as ({ viewId: number, resolveTargetId: number | null } | null)[] | undefined
-          return attachments?.some(attachment => attachment !== null && (this.surfaceViews.has(attachment.viewId) || (attachment.resolveTargetId !== null && this.surfaceViews.has(attachment.resolveTargetId)))) ?? false
+          return attachments?.some(attachment => attachment !== null && (this.surfaceViewIds.has(attachment.viewId) || (attachment.resolveTargetId !== null && this.surfaceViewIds.has(attachment.resolveTargetId)))) ?? false
         }
         default:
           return false

@@ -14,7 +14,7 @@ use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use nsh_gpu::{GpuContext, GpuEvent, GpuRenderer, wgpu};
 use serde_json::{Value, json};
 
-use super::WgpuDevice;
+use super::{Table, WgpuDevice};
 use crate::{
     NativeCanvas2D, NativeImageBitmap, PixiGpuRenderer, PixiSurface,
     surface::SURFACE_ID,
@@ -1170,21 +1170,161 @@ fn thousands_of_frames_through_the_bridge_keep_the_device() {
         device
             .submit(vec![command], true)
             .expect("submitted and presented");
+        device.destroy_texture_view(view);
         render(&mut renderer, &gpu, &target, &mut events);
     }
     assert_eq!(surface.presented_frames(), 3000);
-    // Views and the surface's back buffer do not accumulate per frame: only
-    // the PNG's resources and the one live surface texture/view remain.
+    // Views do not accumulate per frame (the bridge retires each frame's
+    // surface view), and both alternating surface buffers keep stable texture
+    // ids: only the PNG's texture and the two live surface textures remain.
+    assert_eq!(device.surface_textures.len(), 2);
     assert!(
-        device.views.items.len() <= 4,
+        device.views.len() <= 4,
         "the surface's per-frame views accumulate: {} views",
-        device.views.items.len()
+        device.views.len()
     );
-    assert!(
-        device.textures.items.len() <= 4,
+    assert_eq!(
+        device.textures.len(),
+        3,
         "the surface's per-frame textures accumulate: {} textures",
-        device.textures.items.len()
+        device.textures.len()
     );
+}
+
+#[test]
+fn table_slots_reuse_indices_with_fresh_generations_and_retain_frees_them() {
+    let mut table: Table<u32> = Table::new("widget");
+    let first = table.alloc(1);
+    let second = table.alloc(2);
+    let third = table.alloc(3);
+    assert_ne!(first, 0);
+    assert_ne!(second, 0);
+    assert_ne!(third, 0);
+    assert_eq!(table.len(), 3);
+    assert_eq!(*table.get(first).expect("known"), 1);
+
+    // Removing an item frees its slot; its id is rejected afterwards.
+    assert_eq!(table.remove(first), Some(1));
+    assert_eq!(table.remove(first), None);
+    assert_eq!(
+        table.get(first).expect_err("stale id"),
+        format!("no widget {first}: destroyed, or never made")
+    );
+    assert_eq!(table.len(), 2);
+
+    // Reallocating reuses the freed slot with a new generation: the id
+    // differs and the old id still does not name the new item.
+    let fourth = table.alloc(4);
+    assert_ne!(fourth, first);
+    assert_eq!(*table.get(fourth).expect("known"), 4);
+    assert!(table.get(first).is_err());
+    assert_eq!(table.len(), 3);
+
+    // retain frees the slots it drops, rejecting their ids.
+    table.retain(|item| *item != 2);
+    assert!(table.get(second).is_err());
+    assert_eq!(*table.get(third).expect("kept"), 3);
+    assert_eq!(*table.get(fourth).expect("kept"), 4);
+    assert_eq!(table.len(), 2);
+    let fifth = table.alloc(5);
+    assert_ne!(fifth, second);
+    assert!(table.get(second).is_err());
+    assert_eq!(*table.get(fifth).expect("known"), 5);
+
+    // Reusing freed slots keeps the backing vector bounded across far more
+    // allocations than its slots.
+    for value in 0..1_100_000u32 {
+        let id = table.alloc(value);
+        assert!(table.get(id).is_ok());
+        assert!(table.remove(id).is_some());
+    }
+    assert!(
+        table.slots.len() <= 4,
+        "slots grew unboundedly: {}",
+        table.slots.len()
+    );
+}
+
+#[test]
+fn surface_buffers_keep_two_texture_ids_across_frames_and_retire_on_resize() {
+    let gpu = Gpu::new();
+    let (_surface, mut renderer, _woken, mut device) = surface_renderer_device(&gpu);
+    let (_target, mut events) = report_target(&mut renderer, &gpu);
+
+    // The surface alternates between two back buffers: each buffer keeps the
+    // same texture id from frame to frame instead of churning through new ids
+    // (and forgetting views) every acquire.
+    let first = texture_id(&acquire(&mut device));
+    let first_view = device
+        .create_texture_view(first, None)
+        .expect("the first buffer's view");
+    assert_eq!(device.surface_textures, vec![first]);
+    assert!(device.present());
+
+    let second = texture_id(&acquire(&mut device));
+    assert_ne!(first, second);
+    let second_view = device
+        .create_texture_view(second, None)
+        .expect("the second buffer's view");
+    assert_eq!(device.surface_textures, vec![first, second]);
+    assert!(device.present());
+
+    assert_eq!(
+        texture_id(&acquire(&mut device)),
+        first,
+        "the first buffer is known by the same id after the swap"
+    );
+    assert!(device.present());
+    assert_eq!(
+        texture_id(&acquire(&mut device)),
+        second,
+        "the second buffer is known by the same id after the swap"
+    );
+    assert!(device.present());
+    assert_eq!(device.textures.len(), 2);
+    assert_eq!(device.views.len(), 2);
+
+    // A resize makes new buffers: the old surface textures and their views
+    // are forgotten before the new buffer is registered.
+    let large = Target::new(&gpu, 512, 128);
+    render(&mut renderer, &gpu, &large, &mut events);
+    let resized = acquire(&mut device);
+    assert_eq!(
+        (resized["width"].as_u64(), resized["height"].as_u64()),
+        (Some(512), Some(128))
+    );
+    let new_first = texture_id(&resized);
+    assert_ne!(new_first, first);
+    assert_ne!(new_first, second);
+    assert!(device.textures.get(first).is_err());
+    assert!(device.textures.get(second).is_err());
+    assert!(device.views.get(first_view).is_err());
+    assert!(device.views.get(second_view).is_err());
+    assert_eq!(device.surface_textures, vec![new_first]);
+    assert_eq!(device.textures.len(), 1);
+    assert_eq!(device.views.len(), 0);
+
+    // The new size's two buffers stabilize the same way.
+    assert!(device.present());
+    let new_second = texture_id(&acquire(&mut device));
+    assert_ne!(new_second, new_first);
+    let new_second_view = device
+        .create_texture_view(new_second, None)
+        .expect("the new second buffer's view");
+    assert!(device.present());
+    assert_eq!(texture_id(&acquire(&mut device)), new_first);
+    assert!(device.present());
+    assert_eq!(texture_id(&acquire(&mut device)), new_second);
+    assert_eq!(device.surface_textures, vec![new_first, new_second]);
+    assert!(device.views.get(new_second_view).is_ok());
+
+    // Destroying one cached surface texture only forgets it (the surface keeps
+    // its buffers): the other buffer stays cached and its view stays valid.
+    device.destroy_texture(new_second);
+    assert_eq!(device.surface_textures, vec![new_first]);
+    assert!(device.textures.get(new_second).is_err());
+    assert!(device.textures.get(new_first).is_ok());
+    assert!(device.views.get(new_second_view).is_err());
 }
 
 #[test]

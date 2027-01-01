@@ -40,6 +40,7 @@ function setup() {
     submits: [] as { ids: number[], presentAfter: boolean }[],
     errorScopesPushed: [] as string[],
     nextError: null as string | null,
+    submitPresentError: null as string | null,
     acquired: {
       textureId: 100,
       width: 64,
@@ -174,6 +175,8 @@ function setup() {
         ids: [...commandIds],
         presentAfter,
       })
+      if (presentAfter && state.submitPresentError !== null)
+        throw new Error(state.submitPresentError)
     },
     pushErrorScope: (filter) => {
       state.errorScopesPushed.push(filter)
@@ -1006,8 +1009,8 @@ test('a command encoder batches every recorded pass op into one finishCommandEnc
   expect(() => device.queue.submit([command])).toThrow(/submitted already/)
 })
 
-test('submit presents only after a fresh surface acquisition and retires the previous surface view', () => {
-  const { device, host, state, backendState } = setup()
+test('submit fuses presentation into host submit and retires each frame\'s surface views', () => {
+  const { device, state, backendState } = setup()
   const canvas = {} as HTMLCanvasElement
   const context = device.canvasContext(canvas)
   context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
@@ -1033,7 +1036,8 @@ test('submit presents only after a fresh surface acquisition and retires the pre
   })
   expect(backendState.presentCalls).toHaveLength(0)
 
-  // Drawing into the acquired back buffer presents through the backend.
+  // Drawing into the acquired back buffer presents in the same host submit
+  // call, and retires the frame's surface view once presented.
   const frame1Encoder = device.createCommandEncoder()
   const frame1Pass = frame1Encoder.beginRenderPass({
     colorAttachments: [
@@ -1045,12 +1049,13 @@ test('submit presents only after a fresh surface acquisition and retires the pre
   device.queue.submit([frame1])
   expect(state.submits[1]).toEqual({
     ids: [state.commandBufferIds[1]!],
-    presentAfter: false,
+    presentAfter: true,
   })
-  expect(backendState.presentCalls).toEqual([host])
+  expect(backendState.presentCalls).toHaveLength(0)
+  expect(state.destroyedTextureViews).toEqual([view1Id])
 
-  // The next frame acquires a new back buffer: the old surface view is retired
-  // and destroyed when the new texture is acquired.
+  // The next frame acquires the other back buffer; its view is retired when
+  // that frame presents.
   state.acquired = {
     textureId: 101,
     width: 64,
@@ -1060,6 +1065,7 @@ test('submit presents only after a fresh surface acquisition and retires the pre
   const texture2 = context.getCurrentTexture()
   expect(state.destroyedTextureViews).toEqual([view1Id])
   const view2 = texture2.createView()
+  const view2Id = state.textureViewCreates[1]!.id
   const frame2Encoder = device.createCommandEncoder()
   const frame2Pass = frame2Encoder.beginRenderPass({
     colorAttachments: [
@@ -1069,10 +1075,15 @@ test('submit presents only after a fresh surface acquisition and retires the pre
   frame2Pass.end()
   const frame2 = frame2Encoder.finish()
   device.queue.submit([frame2])
-  expect(backendState.presentCalls).toHaveLength(2)
+  expect(state.submits[2]).toEqual({
+    ids: [state.commandBufferIds[2]!],
+    presentAfter: true,
+  })
+  expect(state.destroyedTextureViews).toEqual([view1Id, view2Id])
+  expect(backendState.presentCalls).toHaveLength(0)
 
   // Without another getCurrentTexture() since the last present, drawing into the
-  // still-known surface view does not present again.
+  // old surface view does not present again.
   const frame3Encoder = device.createCommandEncoder()
   const frame3Pass = frame3Encoder.beginRenderPass({
     colorAttachments: [
@@ -1082,10 +1093,11 @@ test('submit presents only after a fresh surface acquisition and retires the pre
   frame3Pass.end()
   const frame3 = frame3Encoder.finish()
   device.queue.submit([frame3])
-  expect(backendState.presentCalls).toHaveLength(2)
-  expect(state.submits.map(call => call.presentAfter)).toEqual([false, false, false, false])
+  expect(backendState.presentCalls).toHaveLength(0)
+  expect(state.submits.map(call => call.presentAfter)).toEqual([false, true, true, false])
 
-  // A backend that cannot present surfaces as a validation error.
+  // A host that cannot present surfaces as a validation error from the fused
+  // submit call.
   state.acquired = {
     textureId: 102,
     width: 64,
@@ -1101,7 +1113,7 @@ test('submit presents only after a fresh surface acquisition and retires the pre
   })
   frame4Pass.end()
   const frame4 = frame4Encoder.finish()
-  backendState.presentResult = false
+  state.submitPresentError = 'nothing to present: acquire a surface texture first'
   expect(() => device.queue.submit([frame4])).toThrow(/nothing to present/)
 })
 
@@ -1132,7 +1144,7 @@ test('pushErrorScope/popErrorScope map host errors to WebGPU error types', async
 })
 
 test('mid-frame surface resize mismatch skips encoding and presenting until retried at the new size', () => {
-  const { device, host, state, backendState } = setup()
+  const { device, state, backendState } = setup()
   const canvas = { width: 64, height: 64 } as HTMLCanvasElement
   const context = device.canvasContext(canvas)
   context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
@@ -1170,13 +1182,16 @@ test('mid-frame surface resize mismatch skips encoding and presenting until retr
     },
   ])
   expect(backendState.presentCalls).toHaveLength(0)
+  const viewId = state.textureViewCreates[0]!.id
   expect(device.takeSurfaceSizeMismatch()).toBe(true)
   expect(device.takeSurfaceSizeMismatch()).toBe(false)
+  expect(state.destroyedTextureViews).toEqual([viewId])
 
   // After PixiView resizes the canvas to 80×64, the retry acquires, encodes, submits and presents.
   canvas.width = 80
   canvas.height = 64
   const retryView = context.getCurrentTexture().createView()
+  const retryViewId = state.textureViewCreates[1]!.id
   const retryEncoder = device.createCommandEncoder()
   const retryPass = retryEncoder.beginRenderPass({
     colorAttachments: [
@@ -1188,6 +1203,118 @@ test('mid-frame surface resize mismatch skips encoding and presenting until retr
   expect(state.commandBufferIds).toHaveLength(2)
 
   device.queue.submit([retryFrame])
-  expect(backendState.presentCalls).toEqual([host])
+  expect(state.submits).toEqual([
+    {
+      ids: [state.commandBufferIds[0]!],
+      presentAfter: false,
+    },
+    {
+      ids: [state.commandBufferIds[1]!],
+      presentAfter: true,
+    },
+  ])
+  expect(backendState.presentCalls).toHaveLength(0)
+  expect(state.destroyedTextureViews).toEqual([viewId, retryViewId])
   expect(device.takeSurfaceSizeMismatch()).toBe(false)
+})
+
+test('alternating surface buffers keep their texture ids and retire views per texture on resize', () => {
+  const { device, state } = setup()
+  const canvas = { width: 64, height: 64 } as HTMLCanvasElement
+  const context = device.canvasContext(canvas)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+
+  const drawFrame = (view: GPUTextureView) => {
+    const encoder = device.createCommandEncoder()
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [
+        { view, loadOp: 'clear', storeOp: 'store' },
+      ],
+    })
+    pass.end()
+    device.queue.submit([
+      encoder.finish(),
+    ])
+  }
+
+  // Frame 1 acquires buffer 100 and presents it; its view is retired on present.
+  state.acquired = {
+    textureId: 100,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture1 = context.getCurrentTexture()
+  drawFrame(texture1.createView())
+  expect(state.submits.map(call => call.presentAfter)).toEqual([true])
+  expect(state.textureViewCreates.map(create => create.textureId)).toEqual([100])
+  expect(state.destroyedTextureViews).toEqual([state.textureViewCreates[0]!.id])
+
+  // Frame 2 acquires the other buffer 101; its view is retired when frame 2 presents.
+  state.acquired = {
+    textureId: 101,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture2 = context.getCurrentTexture()
+  drawFrame(texture2.createView())
+  expect(state.textureViewCreates.map(create => create.textureId)).toEqual([100, 101])
+  expect(state.destroyedTextureViews).toEqual(state.textureViewCreates.map(create => create.id))
+
+  // Frame 3 returns to buffer 100: the host reuses the id and the proxy creates
+  // a fresh view for it, retiring that view when the frame presents.
+  state.acquired = {
+    textureId: 100,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture3 = context.getCurrentTexture()
+  drawFrame(texture3.createView())
+  expect(state.textureViewCreates.map(create => create.textureId)).toEqual([100, 101, 100])
+  expect(state.destroyedTextureViews).toEqual(state.textureViewCreates.map(create => create.id))
+
+  // An outstanding view of an old-target surface texture is retired when the
+  // target resizes, before the new target's view is created.
+  texture1.createView()
+  const staleViewId = state.textureViewCreates[3]!.id
+  state.acquired = {
+    textureId: 200,
+    width: 128,
+    height: 96,
+    format: 'bgra8unorm',
+  }
+  const texture4 = context.getCurrentTexture()
+  expect(state.destroyedTextureViews).toEqual([
+    state.textureViewCreates[0]!.id,
+    state.textureViewCreates[1]!.id,
+    state.textureViewCreates[2]!.id,
+    staleViewId,
+  ])
+  drawFrame(texture4.createView())
+  expect(state.textureViewCreates[4]!.textureId).toBe(200)
+  expect(state.destroyedTextureViews).toEqual(state.textureViewCreates.map(create => create.id))
+})
+
+test('destroying a surface texture retires its tracked views', () => {
+  const { device, state } = setup()
+  const context = device.canvasContext({ width: 64, height: 64 } as HTMLCanvasElement)
+  context.configure({ device, format: 'bgra8unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT })
+  state.acquired = {
+    textureId: 100,
+    width: 64,
+    height: 64,
+    format: 'bgra8unorm',
+  }
+  const texture = context.getCurrentTexture()
+  texture.createView()
+  const viewId = state.textureViewCreates[0]!.id
+  texture.destroy()
+  expect(state.destroyedTextureViews).toEqual([viewId])
+  expect(state.destroyedTextures).toEqual([100])
+  // A second destroy is a no-op.
+  texture.destroy()
+  expect(state.destroyedTextureViews).toEqual([viewId])
+  expect(state.destroyedTextures).toEqual([100])
 })
