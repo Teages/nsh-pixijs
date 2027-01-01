@@ -1558,3 +1558,83 @@ test('clearRect clears full, integer, fractional, rotated, negative and clipped 
     expect(pixelsOf(image, 3, 5, 1, 1)).toEqual([opaqueRed])
   }
 })
+
+test('repeated text drawing hits the glyph cache with bit-identical pixels for fill, stroke, bold and transforms', () => {
+  if (!native)
+    return
+  const render = (font: string, transform: boolean, stroke: boolean) => {
+    const { context } = canvasOf(240, 100)
+    context.font = font
+    context.fillStyle = '#ffffff'
+    context.strokeStyle = '#ff0000'
+    context.lineWidth = 2
+    if (transform)
+      context.scale(1.5, 1.25)
+    if (stroke)
+      context.strokeText('Cache WAVE 你好', 4, 64)
+    else
+      context.fillText('Cache WAVE 你好', 4, 64)
+    return Array.from(context.getImageData(0, 0, 240, 100).data)
+  }
+  for (const [font, transform, stroke] of [
+    ['32px Arial', false, false],
+    ['32px Arial', true, false],
+    ['32px Arial', false, true],
+    ['700 32px Arial', false, false],
+    ['italic 32px Arial', true, false],
+  ] as const) {
+    const first = render(font, transform, stroke)
+    expect(first.some((value, index) => index % 4 === 3 && value > 0)).toBe(true)
+    expect(render(font, transform, stroke)).toEqual(first)
+  }
+  const { context } = canvasOf(160, 60)
+  context.font = '32px Arial'
+  const metrics = context.measureText('Cache WAVE')
+  expect(context.measureText('Cache WAVE')).toEqual(metrics)
+  context.font = '40px Arial'
+  expect(context.measureText('Cache WAVE').width).toBeGreaterThan(metrics.width)
+  context.font = '32px Arial'
+  expect(context.measureText('Cache WAVE')).toEqual(metrics)
+})
+
+test('drawImage crops an ImageBitmap before premultiplying, matching a premultiplied canvas draw', async () => {
+  if (!native)
+    return
+  // A 2 × 2 RGBA PNG: red, green / half-transparent blue, transparent.
+  const ALPHA_QUAD_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP4z8DwHwyBdAOQYAAAPVcFfLGro8IAAAAASUVORK5CYII='
+  const bitmap = await createImageBitmap(new Blob([
+    Uint8Array.from(atob(ALPHA_QUAD_PNG), char => char.charCodeAt(0)),
+  ]))
+  const reference = canvasOf(2, 2)
+  reference.context.fillStyle = '#ff0000'
+  reference.context.fillRect(0, 0, 1, 1)
+  reference.context.fillStyle = '#00ff00'
+  reference.context.fillRect(1, 0, 1, 1)
+  reference.context.fillStyle = 'rgba(0,0,255,0.5)'
+  reference.context.fillRect(0, 1, 1, 1)
+  expect(pixelsOf(reference.context.getImageData(0, 1, 1, 1), 0, 0, 1, 1)).toEqual([
+    [0, 0, 255, 128],
+  ])
+
+  const setup = (context: NshCanvasRenderingContext2D) => {
+    context.translate(1.5, 0.5)
+    context.shadowColor = 'rgba(0,0,255,1)'
+    context.shadowBlur = 2
+  }
+  const cases: [number, number, number, number, number, number, number, number][] = [
+    [0, 0, 1, 1, 0, 0, 6, 6],
+    [-1, -1, 2, 2, 0, 0, 8, 8],
+    [0.5, 0.25, 1.5, 1.5, 1, 1, 8, 6],
+    [0, 0, 2, 2, 1, 1, 10, 10],
+  ]
+  for (const [sx, sy, sw, sh, dx, dy, dw, dh] of cases) {
+    const fromBitmap = canvasOf(24, 24)
+    setup(fromBitmap.context)
+    fromBitmap.context.drawImage(bitmap, sx, sy, sw, sh, dx, dy, dw, dh)
+    const fromCanvas = canvasOf(24, 24)
+    setup(fromCanvas.context)
+    fromCanvas.context.drawImage(reference.canvas, sx, sy, sw, sh, dx, dy, dw, dh)
+    expect(Array.from(fromBitmap.context.getImageData(0, 0, 24, 24).data))
+      .toEqual(Array.from(fromCanvas.context.getImageData(0, 0, 24, 24).data))
+  }
+})
